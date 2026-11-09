@@ -145,6 +145,11 @@ type RunOptions struct {
 	// output, log lines, panic traces. Optional; when nil those lines are
 	// forwarded to os.Stderr.
 	OnDiagnostic func(line string)
+	// OnStdout receives every stdout line of the child (which is always echoed
+	// to the terminal as before). Optional; when nil the child's stdout is
+	// wired directly to os.Stdout. Used by `cadr run` to tee stdout-based
+	// request logs (e.g. gin) into the TUI's server log.
+	OnStdout func(line string)
 }
 
 // RunCommand runs fullCmd under instrumentation, reporting trace events to
@@ -193,6 +198,11 @@ func RunCommand(fullCmd string, opts RunOptions) error {
 		return fmt.Errorf("failed to setup agent hooks: %v", err)
 	}
 
+	waitStdout, err := pipeStdout(cmd, opts)
+	if err != nil {
+		return err
+	}
+
 	if agent.EnvVar != "" {
 		if agent.EnvValue != "" {
 			// direct value mode (e.g., NODE_OPTIONS="--require /path/to/js_trace.js")
@@ -231,7 +241,12 @@ func RunCommand(fullCmd string, opts RunOptions) error {
 	}
 
 	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
+	// With OnStdout the child's stdout is a pipe (so the tee can see it); ask
+	// Python to keep line-buffering its output, which it would disable on a
+	// non-TTY. Other runtimes log unbuffered.
+	if opts.OnStdout != nil {
+		cmd.Env = append(cmd.Env, "PYTHONUNBUFFERED=1")
+	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return err
@@ -259,7 +274,39 @@ func RunCommand(fullCmd string, opts RunOptions) error {
 		fmt.Fprintln(os.Stderr, line)
 	}
 
-	return cmd.Wait()
+	waitErr := cmd.Wait()
+	// Wait closes the stdout pipe when the command exits; join the tee
+	// goroutine so trailing lines are never lost.
+	waitStdout()
+	return waitErr
+}
+
+// pipeStdout wires the child's stdout for a traced run. Without OnStdout the
+// stdout is wired straight to the terminal exactly as before. With OnStdout it
+// becomes a pipe: every line is echoed to os.Stdout (unchanged terminal
+// behaviour) and handed to the callback. The returned func joins the reader
+// goroutine and must be called after cmd.Wait.
+func pipeStdout(cmd *exec.Cmd, opts RunOptions) (func(), error) {
+	if opts.OnStdout == nil {
+		cmd.Stdout = os.Stdout
+		return func() {}, nil
+	}
+	p, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s := bufio.NewScanner(p)
+		s.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for s.Scan() {
+			line := s.Text()
+			fmt.Println(line)
+			opts.OnStdout(line)
+		}
+	}()
+	return func() { <-done }, nil
 }
 
 // diagEnvelope marks a crash record on the event transport so a listener can tell it

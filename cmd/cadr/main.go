@@ -15,6 +15,7 @@ import (
 
 	"github.com/abhinavdevarakonda/cadr/internal/agents"
 	"github.com/abhinavdevarakonda/cadr/internal/analyzer"
+	"github.com/abhinavdevarakonda/cadr/internal/frameworks"
 	"github.com/abhinavdevarakonda/cadr/internal/graph"
 	_ "github.com/abhinavdevarakonda/cadr/internal/lang/c"
 	_ "github.com/abhinavdevarakonda/cadr/internal/lang/golang"
@@ -75,11 +76,7 @@ func main() {
 
 	// cadr or cadr <path> → open TUI directly
 	if len(os.Args) < 2 {
-		result := analyzeOrExit(".")
-		if err := tui.Start(result.Graph, "."); err != nil {
-			fmt.Fprintf(os.Stderr, "cadr: %v\n", err)
-			os.Exit(1)
-		}
+		startUnifiedTUI(".")
 		return
 	}
 
@@ -105,10 +102,7 @@ func main() {
 			os.Exit(2)
 		}
 		result := analyzeOrExit(command)
-		if err := tui.Start(result.Graph, command); err != nil {
-			fmt.Fprintf(os.Stderr, "cadr: %v\n", err)
-			os.Exit(1)
-		}
+		startUnifiedTUIAt(result.Graph, command)
 		return
 	}
 
@@ -277,6 +271,10 @@ func main() {
 		// Capture the child's stderr for crash records and forward them to a TUI
 		// listening on the socket (`cadr .` in another terminal) — the TUI only
 		// receives events otherwise, so it could never mark a failure.
+		serverLog := startServerLog(cmdStr)
+		if serverLog != nil {
+			defer serverLog.Close()
+		}
 		diag := tracer.NewDiagnostics()
 		sender := tracer.NewDiagSender(tracer.LoadConfig("."))
 		defer sender.Close()
@@ -303,6 +301,9 @@ func main() {
 		onDiag := func(line string) {
 			diag.Add(line)
 			fmt.Fprintln(os.Stderr, line) // keep showing the app's own output
+			if serverLog != nil {
+				fmt.Fprintln(serverLog, line) // tee for the TUI's logs screen
+			}
 			if tracer.LooksLikeCrash(line) {
 				inCrash = true
 			}
@@ -317,6 +318,13 @@ func main() {
 				fmt.Fprintf(os.Stderr, " [TRACE FALLBACK] %s\n", e.Name)
 			},
 			OnDiagnostic: onDiag,
+			// Stdout is not a trace channel, but request logs from frameworks
+			// like gin land here; tee them so the logs screen sees them too.
+			OnStdout: func(line string) {
+				if serverLog != nil {
+					fmt.Fprintln(serverLog, line)
+				}
+			},
 		}); err != nil {
 			forward()
 			fmt.Printf("Error: %v\n", err)
@@ -520,4 +528,50 @@ func loadDefaultRunCmd(root string) (string, string) {
 		}
 	}
 	return runCmd, runLang
+}
+
+// startUnifiedTUI analyzes root and opens the unified shell (screens: 1 main,
+// 2 api, 3 logs) landing on the main screen.
+func startUnifiedTUI(path string) {
+	result := analyzeOrExit(path)
+	startUnifiedTUIAt(result.Graph, path)
+}
+
+// startUnifiedTUIAt is startUnifiedTUI with a pre-built graph.
+func startUnifiedTUIAt(g *graph.Graph, path string) {
+	cfg := loadAPIConfig(path)
+	if err := tui.StartUnified(g, path, loadEndpointsForTUI(path), cfg, tui.ScreenMain); err != nil {
+		fmt.Fprintf(os.Stderr, "cadr: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// loadEndpointsForTUI gathers endpoints for the API screen: the dynamic cache
+// first (written when the app last ran under tracing), falling back to a
+// static framework scan of the source tree.
+func loadEndpointsForTUI(root string) []frameworks.Endpoint {
+	if endpoints, err := loadDynamicEndpoints(root); err == nil && len(endpoints) > 0 {
+		return endpoints
+	}
+	scan, err := analyzer.Scan(root)
+	if err != nil {
+		return nil
+	}
+	return frameworks.DetectAll(scan.Files)
+}
+
+// startServerLog truncates the shared server log the unified TUI's logs screen
+// tails, writing the run command as the first line. Returning nil (e.g. when
+// .cadr cannot be created) just disables the tee.
+func startServerLog(cmd string) *os.File {
+	p := filepath.Join(".cadr", "cache", "server.log")
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		return nil
+	}
+	f, err := os.Create(p)
+	if err != nil {
+		return nil
+	}
+	fmt.Fprintf(f, "$ cadr run %s\n", cmd)
+	return f
 }

@@ -428,6 +428,10 @@ type APIModel struct {
 	fileFieldInput textinput.Model
 	filePathInput  textinput.Model
 
+	// inShell is true when the model runs inside the unified shell, which
+	// owns the 1/2/3 screen shortcuts (the help bar only advertises them then).
+	inShell bool
+
 	// saved request caches, refreshed after every save instead of being
 	// re-read from disk per rendered row
 	cache         APICache
@@ -454,6 +458,14 @@ type responseMsg struct {
 
 func (m APIModel) Init() tea.Cmd {
 	return nil
+}
+
+// capturesText reports whether any text-entry mode (list search, response
+// search, form field editing) currently owns the keyboard, so the shell must
+// not intercept digit shortcuts while the user is typing.
+func (m APIModel) capturesText() bool {
+	return m.searchActive || m.responseSearchActive ||
+		(m.screen == FormScreen && m.formEditing)
 }
 
 // input management helpers
@@ -1607,6 +1619,9 @@ func (m APIModel) View() string {
 		}
 	} else if m.screen == ListScreen {
 		helpBar = faintStyle.Render(" j/k: navigate · enter: request builder · ctrl+s: execute · t/tab: toggle tab · q: quit")
+		if m.inShell {
+			helpBar += faintStyle.Render(" · 1 main · 2 api · 3 logs")
+		}
 	} else {
 		if m.formEditing {
 			if m.focusIdx == m.bodyFieldIdx() {
@@ -2490,7 +2505,9 @@ func deduplicateEndpoints(endpoints []frameworks.Endpoint) []frameworks.Endpoint
 }
 
 // entry point
-func StartAPI(endpoints []frameworks.Endpoint, config APIConfig, g *graph.Graph, startGlobal bool) error {
+// newAPIModel builds the API explorer model. Shared by StartAPI (standalone
+// `cadr api`) and the unified shell's screen 2.
+func newAPIModel(endpoints []frameworks.Endpoint, config APIConfig, g *graph.Graph, startGlobal bool) APIModel {
 	endpoints = deduplicateEndpoints(endpoints)
 	extEndpoints := loadExternalEndpoints()
 	activeSec := 0
@@ -2515,6 +2532,11 @@ func StartAPI(endpoints []frameworks.Endpoint, config APIConfig, g *graph.Graph,
 	model.filePathInput = textinput.New()
 	model.bodyKind = BodyJSON
 	model.refreshCaches()
+	return model
+}
+
+func StartAPI(endpoints []frameworks.Endpoint, config APIConfig, g *graph.Graph, startGlobal bool) error {
+	model := newAPIModel(endpoints, config, g, startGlobal)
 
 	for {
 		p := tea.NewProgram(&model, tea.WithAltScreen())

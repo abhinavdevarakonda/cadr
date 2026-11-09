@@ -72,7 +72,10 @@ func runGoCmd(fullCmd string, opts RunOptions) error {
 	cmd := exec.Command(parts[0], parts[1:]...)
 	cmd.Env = env
 	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
+	waitStdout, err := pipeStdout(cmd, opts)
+	if err != nil {
+		return err
+	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return err
@@ -99,7 +102,9 @@ func runGoCmd(fullCmd string, opts RunOptions) error {
 		fmt.Fprintln(os.Stderr, line)
 	}
 
-	return cmd.Wait()
+	waitErr := cmd.Wait()
+	waitStdout()
+	return waitErr
 }
 
 // goInstrumentUnsupportedFlags are build modes whose standard library differs

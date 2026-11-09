@@ -1056,6 +1056,13 @@ func (m Model) Init() tea.Cmd {
 	return nil
 }
 
+// capturesText reports whether a text-entry mode (the "/" search) currently
+// owns the keyboard, so the shell must not intercept digit shortcuts while
+// the user is typing.
+func (m Model) capturesText() bool {
+	return m.searching
+}
+
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
@@ -1934,6 +1941,12 @@ func (m Model) View() string {
 			"  " + funcStyle.Render("c") + faintStyle.Render("           collapse/restore"),
 			"  " + funcStyle.Render("g g / G") + faintStyle.Render("     top / bottom"),
 			"",
+			headerStyle.Width(40).Render("Screens"),
+			"",
+			"  " + funcStyle.Render("1") + faintStyle.Render("           main (structure / flow)"),
+			"  " + funcStyle.Render("2") + faintStyle.Render("           api explorer"),
+			"  " + funcStyle.Render("3") + faintStyle.Render("           server logs"),
+			"",
 			headerStyle.Width(40).Render("Trace Controls"),
 			"",
 			"  " + funcStyle.Render("H/L") + faintStyle.Render("         scrub history"),
@@ -2058,57 +2071,9 @@ func startErrorDispatcher(getProg func() *tea.Program) chan<- []tracer.TraceErro
 }
 
 func Start(g *graph.Graph, projectRoot string) error {
-	m := NewModel(g, projectRoot)
-
-	// Passive Listening: Nav listens on project socket/port
-	var prog *tea.Program
-	eventChan := startEventDispatcher(func() *tea.Program { return prog })
-
-	errChan := startErrorDispatcher(func() *tea.Program { return prog })
-	listener, _ := tracer.StartListenerWithRootDiag(projectRoot, func(e tracer.Event) {
-		eventChan <- e
-	}, func(errs []tracer.TraceError) {
-		select {
-		case errChan <- errs:
-		default:
-		}
-	})
-	if listener != nil {
-		defer listener.Close()
-	}
-
-	// Live filesystem watcher for instant diff updates from external editors & AI agents
-	fileWatcher, _ := diff.StartWatcher(m.projectRoot, func() {
-		if prog != nil {
-			prog.Send(DiffUpdatedMsg{})
-		}
-	})
-	if fileWatcher != nil {
-		defer fileWatcher.Close()
-	}
-
-	for {
-		prog = tea.NewProgram(&m, tea.WithAltScreen())
-		finalModel, err := prog.Run()
-		if err != nil {
-			return err
-		}
-		if returnedModel, ok := finalModel.(Model); ok {
-			m = returnedModel
-			if m.itemToOpen != nil {
-				openEditor(m.itemToOpen)
-				m.itemToOpen = nil
-				if m.diffMgr != nil {
-					if diffs, err := m.diffMgr.ScanAll(); err == nil {
-						m.diffMap = diffs
-					}
-				}
-				m.refreshTree()
-				continue
-			}
-		}
-		return nil
-	}
+	// The standalone main TUI was folded into the unified shell (screens:
+	// 1 main, 2 api, 3 logs); entry points open StartUnified now.
+	return StartUnified(g, projectRoot, nil, APIConfig{}, ScreenMain)
 }
 
 func StartMonitor(g *graph.Graph, target string, projectRoot string) error {
