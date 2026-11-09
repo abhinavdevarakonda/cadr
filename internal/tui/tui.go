@@ -90,7 +90,6 @@ type Model struct {
 	selected      int
 	width         int
 	height        int
-	itemToOpen    *TreeItem
 	rightMode     Mode
 	impactCallees bool // false: callers, true: callees
 	previewScroll int
@@ -1161,6 +1160,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.searchText = ""
 		case "g":
 			m.pendingG = true
+		case "n":
+			m.nextMatch()
 		case "f":
 			m.followLive = !m.followLive
 		case "j", "down":
@@ -1383,58 +1384,55 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.expanded[item.ID] = !m.expanded[item.ID]
 					m.refreshTree()
 				} else if item.Type == graph.FunctionNode || item.Type == graph.FileNode {
-					m.itemToOpen = &m.items[m.selected]
-					return m, tea.Quit
+					return m, openInEditor(&m.items[m.selected])
 				}
 			} else {
 				if m.rightMode == ModePreview {
 					if len(m.items) > 0 {
-						m.itemToOpen = &m.items[m.selected]
-						return m, tea.Quit
+						return m, openInEditor(&m.items[m.selected])
 					}
 				} else if m.rightMode == ModeFlow {
 					if len(m.history) > 0 && m.playhead < len(m.history) {
 						hit := m.history[m.playhead]
 
 						// Try to resolve it perfectly to a known graph node
-						found := false
+						var target *TreeItem
 						for id, n := range m.graph.Nodes {
 							if n.Type == graph.FunctionNode && (n.Name == hit.Name || strings.HasSuffix(hit.Name, "."+n.Name)) && strings.HasSuffix(hit.File, n.Path) {
-								m.itemToOpen = &TreeItem{
+								target = &TreeItem{
 									ID:   id,
 									Path: n.Path,
 									Line: n.Line,
 								}
-								found = true
 								break
 							}
 						}
 
 						// Fallback: If it's a class or internal Python module not in the static graph, open it anyway!
-						if !found {
-							m.itemToOpen = &TreeItem{
+						if target == nil {
+							target = &TreeItem{
 								ID:   "dynamic-fallback",
 								Path: hit.File,
 								Line: hit.Line,
 							}
 						}
 
-						return m, tea.Quit
+						return m, openInEditor(target)
 					}
 				} else if len(m.rightItems) > 0 {
 					res := m.rightItems[m.rightSelected]
 					n := m.graph.Nodes[res.ID]
 					if n != nil {
-						m.itemToOpen = &TreeItem{
+						target := &TreeItem{
 							ID:   n.ID,
 							Path: n.Path,
 						}
 						if !m.impactCallees {
-							m.itemToOpen.Line = res.Line // call site in caller's file
+							target.Line = res.Line // call site in caller's file
 						} else {
-							m.itemToOpen.Line = n.Line // callee's definition
+							target.Line = n.Line // callee's definition
 						}
-						return m, tea.Quit
+						return m, openInEditor(target)
 					}
 				}
 			}
@@ -1496,6 +1494,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}()
 		}
 		return m, nil
+	case editorDoneMsg:
+		// The TUI stayed alive around $EDITOR (tea.ExecProcess); refresh what
+		// the edit may have changed.
+		if m.diffMgr != nil {
+			if diffs, err := m.diffMgr.ScanAll(); err == nil {
+				m.diffMap = diffs
+			}
+		}
+		m.refreshTree()
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -1507,11 +1515,50 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// nextMatch jumps to the next hit of the last search query (m.searchText
+// survives closing the search), wrapping around: the tree selection when the
+// left pane is focused, the flow playhead when the right pane shows a trace.
+func (m *Model) nextMatch() {
+	if m.searchText == "" {
+		return
+	}
+	q := strings.ToLower(m.searchText)
+
+	if m.focus == 1 && m.rightMode == ModeFlow {
+		n := len(m.history)
+		if n == 0 {
+			return
+		}
+		for i := 1; i <= n; i++ {
+			idx := (m.playhead + i) % n
+			if strings.Contains(strings.ToLower(m.history[idx].Name), q) {
+				m.playhead = idx
+				m.isLive = false
+				m.syncToHistory()
+				return
+			}
+		}
+		return
+	}
+
+	n := len(m.items)
+	if n == 0 {
+		return
+	}
+	for i := 1; i <= n; i++ {
+		idx := (m.selected + i) % n
+		if strings.Contains(strings.ToLower(m.items[idx].Name), q) {
+			m.selected = idx
+			m.previewScroll = 0
+			return
+		}
+	}
+}
+
 func (m Model) View() string {
 	if m.width == 0 {
 		return "Initializing..."
 	}
-
 	// 1. Title bar. The path is clipped so a long project can never push the bar
 	// past the terminal width (which used to clip it entirely).
 	pathBudget := m.width - len("cadr | ") - 1
@@ -1527,7 +1574,7 @@ func (m Model) View() string {
 		Render(title)
 
 	// calculate remaining pane height
-	paneHeight := m.height - lipgloss.Height(topBar) - 5
+	paneHeight := m.height - lipgloss.Height(topBar) - 7 // boxed bottom bar (3) + box borders + pill breathing rows (4)
 	if paneHeight < 0 {
 		paneHeight = 0
 	}
@@ -1550,14 +1597,9 @@ func (m Model) View() string {
 	}
 	clipStyle := lipgloss.NewStyle().MaxWidth(contentWidth)
 
-	// 2. Left Pane (Structure)
+	// 2. Left Pane (Structure) — the pane title lives on the box border
+	// (paneBox below), so content starts right away.
 	leftLines := make([]string, 0, paneHeight)
-	leftHeader := "Structure"
-	if m.focus == 0 {
-		leftHeader = "> " + leftHeader
-	}
-	leftLines = append(leftLines, headerStyle.Width(contentWidth).Render(leftHeader))
-	leftLines = append(leftLines, "")
 
 	start := 0
 	if paneHeight > 4 && len(m.items) > paneHeight-4 {
@@ -1576,7 +1618,7 @@ func (m Model) View() string {
 		leftLines = append(leftLines, clipStyle.Render("  "+faintStyle.Render("No source files found")))
 	}
 
-	for i := start; i < len(m.items) && i < start+paneHeight-4; i++ {
+	for i := start; i < len(m.items) && i < start+paneHeight-2; i++ {
 		item := m.items[i]
 		indentStr := strings.Repeat("  ", item.Depth)
 
@@ -1743,40 +1785,17 @@ func (m Model) View() string {
 	for len(leftLines) < paneHeight {
 		leftLines = append(leftLines, "")
 	}
-	leftPaneStr := lipgloss.JoinVertical(lipgloss.Top, leftLines...)
-	leftPane := paneStyle.Width(halfWidth).MaxWidth(halfWidth).Render(leftPaneStr)
+	leftPane := paneBox("Structure", m.focus == 0, leftLines, halfWidth, paneHeight+4)
 
 	// 3. Right pane
 	rightLines := make([]string, 0, paneHeight)
 
-	// Render active tab header. Only the current mode is shown so narrow
-	// terminals don't wrap the tab list onto a second line.
-	tabName := "Preview"
-	switch m.rightMode {
-	case ModeImpact:
-		if m.impactCallees {
-			tabName = "Impact (Callees)"
-		} else {
-			tabName = "Impact (Callers)"
-		}
-	case ModeFlow:
-		tabName = "Flow"
-	}
-
-	activeTabStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("14")).Bold(true)
-	headerText := activeTabStyle.Render(tabName)
-	if m.focus == 1 {
-		headerText = glowStyle.Render("● ") + headerText
-	}
-	rightLines = append(rightLines, headerStyle.Width(rightContentWidth).Render(headerText))
-	rightLines = append(rightLines, "")
-
 	if m.rightMode == ModePreview {
-		previewLines := m.renderPreview(rightContentWidth, paneContent-4)
+		previewLines := m.renderPreview(rightContentWidth, paneContent-2)
 		rightLines = append(rightLines, previewLines...)
 	} else if m.rightMode == ModeFlow {
 		groups := m.flowGroups()
-		visibleCount := paneContent - 4
+		visibleCount := paneContent - 2
 		if visibleCount < 1 {
 			visibleCount = 1
 		}
@@ -1857,8 +1876,7 @@ func (m Model) View() string {
 	if paneContent < paneHeight {
 		rightLines = append(rightLines, errStyle.Render("✗ "+fitLine(m.errText, rightContentWidth-3)))
 	}
-	rightPaneStr := lipgloss.JoinVertical(lipgloss.Top, rightLines...)
-	rightPane := paneStyle.Width(rightWidth).MaxWidth(rightWidth).Render(rightPaneStr)
+	rightPane := paneBox(rightPaneTitle(m.rightMode, m.impactCallees), m.focus == 1, rightLines, rightWidth, paneHeight+4)
 
 	// 4. Bottom Bar
 	panes := lipgloss.JoinHorizontal(lipgloss.Top, leftPane, rightPane)
@@ -1907,8 +1925,9 @@ func (m Model) View() string {
 	if m.searching {
 		footerStr = lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Bold(true).Render(" / ") + m.searchText + " "
 	} else {
-		// Pad between left and right
-		gap := m.width - lipgloss.Width(statusLeft) - lipgloss.Width(statusRight) - 1
+		// Pad between left and right. paneBox adds one padding cell per side,
+		// so the usable width is width-4.
+		gap := m.width - 4 - lipgloss.Width(statusLeft) - lipgloss.Width(statusRight) - 1
 		if gap < 1 {
 			gap = 1
 		}
@@ -1917,14 +1936,7 @@ func (m Model) View() string {
 
 	// MaxWidth is the safety net: the bar can never force the layout wider than the
 	// terminal, which is what used to clip the title bar.
-	bottomBar := lipgloss.NewStyle().
-		Width(m.width).
-		MaxWidth(m.width).
-		Border(lipgloss.NormalBorder(), true, false, false, false).
-		BorderForeground(lipgloss.Color("240")).
-		Foreground(lipgloss.Color("252")).
-		Render(footerStr)
-
+	bottomBar := paneBox("", false, []string{footerStr}, m.width, 3)
 	// 5. Help overlay
 	if m.showHelp {
 		helpContent := []string{
@@ -1969,11 +1981,24 @@ func (m Model) View() string {
 	return lipgloss.JoinVertical(lipgloss.Top, topBar, panes, bottomBar)
 }
 
-func openEditor(item *TreeItem) error {
-	var sttyOutput []byte
-	if runtime.GOOS != "windows" {
-		sttyOutput, _ = exec.Command("stty", "-g").Output()
+// rightPaneTitle is the chip title for the right pane's current mode.
+func rightPaneTitle(mode Mode, callees bool) string {
+	switch mode {
+	case ModeImpact:
+		if callees {
+			return "Impact (Callees)"
+		}
+		return "Impact (Callers)"
+	case ModeFlow:
+		return "Flow"
+	default:
+		return "Preview"
 	}
+}
+
+// editorCommand builds the $EDITOR command for a file location. The terminal
+// itself is managed by bubbletea (tea.ExecProcess), so no stty juggling.
+func editorCommand(path string, line int) *exec.Cmd {
 	editor := os.Getenv("EDITOR")
 	if editor == "" {
 		if runtime.GOOS == "windows" {
@@ -1982,25 +2007,24 @@ func openEditor(item *TreeItem) error {
 			editor = "nvim"
 		}
 	}
-	var cmd *exec.Cmd
 	if strings.Contains(editor, "vim") || strings.Contains(editor, "nvim") {
-		cmd = exec.Command(editor, fmt.Sprintf("+%d", item.Line), item.Path)
+		return exec.Command(editor, fmt.Sprintf("+%d", line), path)
 	} else if strings.Contains(editor, "code") || strings.Contains(editor, "cursor") {
-		cmd = exec.Command(editor, "-g", fmt.Sprintf("%s:%d", item.Path, item.Line))
-	} else {
-		cmd = exec.Command(editor, item.Path)
+		return exec.Command(editor, "-g", fmt.Sprintf("%s:%d", path, line))
 	}
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error running editor: %v\n", err)
-	}
-	if runtime.GOOS != "windows" && len(sttyOutput) > 0 {
-		exec.Command("stty", string(sttyOutput)).Run()
-	}
-	return nil
+	return exec.Command(editor, path)
 }
+
+// openInEditor suspends the TUI via tea.ExecProcess, runs $EDITOR on the
+// location with the terminal released (no alt-screen flash), and reports back
+// with editorDoneMsg so diffs and the tree can be refreshed.
+func openInEditor(item *TreeItem) tea.Cmd {
+	cmd := editorCommand(item.Path, item.Line)
+	return tea.ExecProcess(cmd, func(err error) tea.Msg { return editorDoneMsg{} })
+}
+
+// editorDoneMsg arrives after $EDITOR exits from a tea.ExecProcess round-trip.
+type editorDoneMsg struct{}
 
 func startEventDispatcher(getProg func() *tea.Program) chan<- tracer.Event {
 	events := make(chan tracer.Event, 10000)
@@ -2073,7 +2097,7 @@ func startErrorDispatcher(getProg func() *tea.Program) chan<- []tracer.TraceErro
 func Start(g *graph.Graph, projectRoot string) error {
 	// The standalone main TUI was folded into the unified shell (screens:
 	// 1 main, 2 api, 3 logs); entry points open StartUnified now.
-	return StartUnified(g, projectRoot, nil, APIConfig{}, ScreenMain)
+	return StartUnified(g, projectRoot, nil, APIConfig{}, ShellOptions{StartScreen: ScreenMain})
 }
 
 func StartMonitor(g *graph.Graph, target string, projectRoot string) error {
@@ -2134,22 +2158,9 @@ func StartMonitor(g *graph.Graph, target string, projectRoot string) error {
 		}()
 	}
 
-	for {
-		prog = tea.NewProgram(&m, tea.WithAltScreen())
-		finalModel, err := prog.Run()
-		if err != nil {
-			return err
-		}
-		if returnedModel, ok := finalModel.(Model); ok {
-			m = returnedModel
-			if m.itemToOpen != nil {
-				openEditor(m.itemToOpen)
-				m.itemToOpen = nil
-				continue
-			}
-		}
-		return nil
-	}
+	prog = tea.NewProgram(&m, tea.WithAltScreen())
+	_, err = prog.Run()
+	return err
 }
 
 func formatFileSize(b int64) string {
@@ -2243,35 +2254,48 @@ func (m *Model) renderPreview(contentWidth int, maxLines int) []string {
 			}
 
 			count := 0
-			for dRel, fd := range m.diffMap {
+			// Map iteration order is random and would shuffle the list on
+			// every frame — collect and sort deterministically.
+			dirs := make([]string, 0, len(m.diffMap))
+			for dRel := range m.diffMap {
 				if prefix == "" || strings.HasPrefix(dRel, prefix) {
-					count++
-					fileLine := fmt.Sprintf("  ~ %s (+%d -%d, %s)", dRel, fd.AddedCount, fd.DeletedCount, diff.FormatRelativeTime(fd.ModTime))
-					lines = append(lines, clipStyle.Render(diffBadgeStyle.Render(fileLine)))
+					dirs = append(dirs, dRel)
+				}
+			}
+			sort.Strings(dirs)
+			for _, dRel := range dirs {
+				fd := m.diffMap[dRel]
+				count++
+				fileLine := fmt.Sprintf("  ~ %s (+%d -%d, %s)", dRel, fd.AddedCount, fd.DeletedCount, diff.FormatRelativeTime(fd.ModTime))
+				lines = append(lines, clipStyle.Render(diffBadgeStyle.Render(fileLine)))
 
-					for _, node := range m.graph.Nodes {
-						if node.Type == graph.FunctionNode && filepath.Clean(node.Path) == dRel {
-							if fd.FunctionHasDiff(node.Line, node.EndLine) {
-								fnAdded := 0
-								fnDeleted := 0
-								for _, l := range fd.Lines {
-									targetLine := l.NewLine
-									if l.Op == diff.OpDelete {
-										targetLine = l.DeletedNearLine
-									}
-									if targetLine >= node.Line && targetLine <= node.EndLine {
-										if l.Op == diff.OpInsert {
-											fnAdded++
-										} else if l.Op == diff.OpDelete {
-											fnDeleted++
-										}
-									}
-								}
-								fnStats := fmt.Sprintf("(+%d -%d) :%d", fnAdded, fnDeleted, node.Line)
-								lines = append(lines, clipStyle.Render("      "+funcStyle.Render("ƒ "+node.Name)+" "+faintStyle.Render(fnStats)))
+				var fns []*graph.Node
+				for _, node := range m.graph.Nodes {
+					if node.Type == graph.FunctionNode && filepath.Clean(node.Path) == dRel {
+						if fd.FunctionHasDiff(node.Line, node.EndLine) {
+							fns = append(fns, node)
+						}
+					}
+				}
+				sort.Slice(fns, func(a, b int) bool { return fns[a].Line < fns[b].Line })
+				for _, node := range fns {
+					fnAdded := 0
+					fnDeleted := 0
+					for _, l := range fd.Lines {
+						targetLine := l.NewLine
+						if l.Op == diff.OpDelete {
+							targetLine = l.DeletedNearLine
+						}
+						if targetLine >= node.Line && targetLine <= node.EndLine {
+							if l.Op == diff.OpInsert {
+								fnAdded++
+							} else if l.Op == diff.OpDelete {
+								fnDeleted++
 							}
 						}
 					}
+					fnStats := fmt.Sprintf("(+%d -%d) :%d", fnAdded, fnDeleted, node.Line)
+					lines = append(lines, clipStyle.Render("      "+funcStyle.Render("ƒ "+node.Name)+" "+faintStyle.Render(fnStats)))
 				}
 			}
 			if count == 0 {

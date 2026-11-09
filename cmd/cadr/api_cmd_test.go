@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -108,5 +109,28 @@ func TestParseAPITimeout(t *testing.T) {
 		if ok != tc.ok || got != tc.want {
 			t.Errorf("parseAPITimeout(%q) = (%v, %v), want (%v, %v)", tc.value, got, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+func TestParseRunArgsTUIFlag(t *testing.T) {
+	runTUI, rest := parseRunArgs([]string{"--tui", "python", "app.py"})
+	if !runTUI {
+		t.Fatal("--tui should be detected")
+	}
+	if strings.Join(rest, " ") != "python app.py" {
+		t.Fatalf("command should exclude --tui, got %q", rest)
+	}
+
+	runTUI, rest = parseRunArgs([]string{"python", "app.py"})
+	if runTUI {
+		t.Fatal("no --tui means plain mode")
+	}
+	if strings.Join(rest, " ") != "python app.py" {
+		t.Fatalf("plain args unchanged, got %q", rest)
+	}
+
+	runTUI, rest = parseRunArgs(nil)
+	if runTUI || rest != nil {
+		t.Fatalf("empty args: tui=%v rest=%v", runTUI, rest)
 	}
 }

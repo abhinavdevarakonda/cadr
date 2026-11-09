@@ -41,15 +41,17 @@ func logTickCmd() tea.Cmd {
 
 const maxLogLines = 10000
 
-// logView is the deliberately plain screen 3: the same top/bottom bars as the
-// other screens, and the body is just the server's log output.
+// logView is the deliberately plain screen 3: a top bar naming the project
+// and the command that produced the log, one big bordered box of raw log text,
+// and the same status bar chrome as the other screens.
 type logView struct {
-	path        string
-	offset      int64  // bytes of the log already consumed
-	lines       []string
-	follow      bool   // pinned to the bottom (default)
-	scrollFrom  int    // rows up from the bottom when not following
-	missing     bool   // log file does not exist (no `cadr run` yet)
+	path       string
+	offset     int64  // bytes of the log already consumed
+	lines      []string
+	runCmd     string // "cadr run ..." header line of the current log
+	follow     bool   // pinned to the bottom (default)
+	scrollFrom int    // rows up from the bottom when not following
+	missing    bool   // log file does not exist (no `cadr run` yet)
 }
 
 func (l *logView) init(projectRoot string) {
@@ -80,6 +82,7 @@ func (l *logView) tail() {
 	if fi.Size() < l.offset {
 		l.offset = 0
 		l.lines = nil
+		l.runCmd = ""
 	}
 	if _, err := f.Seek(l.offset, io.SeekStart); err != nil {
 		return
@@ -91,19 +94,35 @@ func (l *logView) tail() {
 	if n := bytes.LastIndexByte(data, '\n'); n >= 0 {
 		l.lines = append(l.lines, strings.Split(string(data[:n]), "\n")...)
 		l.offset += int64(n + 1)
+		if l.runCmd == "" && len(l.lines) > 0 && strings.HasPrefix(l.lines[0], "$ ") {
+			l.runCmd = strings.TrimPrefix(l.lines[0], "$ ")
+		}
 	}
 	if len(l.lines) > maxLogLines {
 		l.lines = append([]string(nil), l.lines[len(l.lines)-maxLogLines:]...)
 	}
 }
 
+// visibleRows is the number of log body rows for a terminal of the given
+// height (top bar 2 + box borders 4 + status bar 3).
+func (l logView) visibleRows(height int) int {
+	rows := height - 9
+	if rows < 1 {
+		rows = 1
+	}
+	return rows
+}
+
 // scroll handles the log view's own keys; reports whether the key was consumed.
-func (l *logView) scroll(key string) bool {
+// j moves down (toward the tail), k moves up (into history) — same as every
+// other pane. scrollFrom is clamped here, on the model, so the value can never
+// grow past the top of the log.
+func (l *logView) scroll(key string, rows int) bool {
 	switch key {
-	case "j", "down":
+	case "k", "up":
 		l.follow = false
 		l.scrollFrom++
-	case "k", "up":
+	case "j", "down":
 		if l.scrollFrom > 0 {
 			l.scrollFrom--
 		}
@@ -116,6 +135,7 @@ func (l *logView) scroll(key string) bool {
 	default:
 		return false
 	}
+	l.clampScroll(rows)
 	return true
 }
 
@@ -140,7 +160,7 @@ func (m ShellModel) updateLogs(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q", "ctrl+c":
 			return m, tea.Quit
 		}
-		if m.logs.scroll(key) {
+		if m.logs.scroll(key, m.logs.visibleRows(m.main.height)) {
 			return m, nil
 		}
 	case logTickMsg:
@@ -151,9 +171,12 @@ func (m ShellModel) updateLogs(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (l logView) view(project string, width, height int) string {
-	// Top bar: same shape as the main TUI's title bar, plus the run command.
+	// Top bar: project plus the command that produced the log.
 	title := faintStyle.Render("cadr") + faintStyle.Render(" | ") +
 		textStyle.Render(fitLine("project: "+project, width))
+	if l.runCmd != "" && width >= lipgloss.Width(title)+lipgloss.Width(l.runCmd)+6 {
+		title += faintStyle.Render("  |  ") + faintStyle.Render(l.runCmd)
+	}
 	topBar := lipgloss.NewStyle().
 		Width(width).
 		Border(lipgloss.NormalBorder(), false, false, true, false).
@@ -174,26 +197,19 @@ func (l logView) view(project string, width, height int) string {
 	}
 	statusLeft := " " + textStyle.Render(project) + " · " +
 		lipgloss.NewStyle().Foreground(brightYellow).Render("logs")
-	gap := width - lipgloss.Width(statusLeft) - lipgloss.Width(statusRight) - 1
+	gap := width - 4 - lipgloss.Width(statusLeft) - lipgloss.Width(statusRight) - 1
 	if gap < 1 {
 		gap = 1
 	}
-	bottomBar := lipgloss.NewStyle().
-		Width(width).
-		MaxWidth(width).
-		Border(lipgloss.NormalBorder(), true, false, false, false).
-		BorderForeground(lipgloss.Color("240")).
-		Foreground(lipgloss.Color("252")).
-		Render(statusLeft + strings.Repeat(" ", gap) + statusRight)
+	bottomBar := paneBox("", false, []string{statusLeft + strings.Repeat(" ", gap) + statusRight}, width, 3)
 
-	bodyHeight := height - lipgloss.Height(topBar) - lipgloss.Height(bottomBar) - 3
+	boxHeight := height - lipgloss.Height(topBar) - lipgloss.Height(bottomBar)
+	bodyHeight := boxHeight - 4 // box borders + pill breathing rows
 	if bodyHeight < 1 {
 		bodyHeight = 1
 	}
 
-	body := make([]string, 0, bodyHeight+2)
-	body = append(body, headerStyle.Width(width).Render("> Server Logs"), "")
-
+	var body []string
 	if l.missing {
 		body = append(body, "  "+faintStyle.Render("no server logs yet — start your app with: cadr run <command>"))
 	} else {
@@ -207,29 +223,20 @@ func (l logView) view(project string, width, height int) string {
 			start = 0
 		}
 		for i := start; i < total; i++ {
-			body = append(body, clipLogs(l.lines[i], width))
+			// paneBox clips each line to the inner width, so long lines can
+			// never break the border.
+			body = append(body, l.lines[i])
 		}
 	}
 
-	content := lipgloss.JoinVertical(lipgloss.Left,
+	return lipgloss.JoinVertical(lipgloss.Left,
 		topBar,
-		strings.Join(body, "\n"),
-		bottomBar,
-	)
-	return content
+		paneBox("Server Logs", true, body, width, boxHeight),
+		bottomBar)
 }
 
-// clipLogs hard-wraps a log line to the terminal width so long lines never
-// break the layout (the last row wins, like the other panes).
-func clipLogs(line string, width int) string {
-	if width < 4 {
-		width = 4
-	}
-	if len(line) <= width-2 {
-		return "  " + line
-	}
-	return "  " + line[len(line)-(width-2):]
-}
+// clipLogs was removed: paneBox clips each row to the box's inner width, so
+// long log lines can never push past the border.
 
 // ShellModel hosts the main TUI, the API explorer and the server-log screen in
 // one bubbletea program. Key presses go to the active screen; async messages
@@ -242,13 +249,17 @@ type ShellModel struct {
 	logs   logView
 }
 
-func NewShell(g *graph.Graph, projectRoot string, endpoints []frameworks.Endpoint, config APIConfig, startScreen int) ShellModel {
+func NewShell(g *graph.Graph, projectRoot string, endpoints []frameworks.Endpoint, config APIConfig, startScreen int, flow bool) ShellModel {
 	shell := ShellModel{
 		active: startScreen,
 		main:   NewModel(g, projectRoot),
 		api:    newAPIModel(endpoints, config, g, false),
 	}
 	shell.api.inShell = true
+	if flow {
+		shell.main.isMonitoring = true
+		shell.main.rightMode = ModeFlow
+	}
 	shell.logs.init(shell.main.projectRoot)
 	if startScreen != ScreenMain && startScreen != ScreenAPI && startScreen != ScreenLogs {
 		shell.active = ScreenMain
@@ -363,12 +374,21 @@ func (m ShellModel) View() string {
 	}
 }
 
+// ShellOptions configures StartUnified.
+type ShellOptions struct {
+	// StartScreen is the screen the shell lands on (ScreenMain/ScreenAPI/ScreenLogs).
+	StartScreen int
+	// Flow presets the main TUI to live flow monitoring (`cadr run --tui`):
+	// the right pane starts in Flow mode tracking events as they arrive.
+	Flow bool
+}
+
 // StartUnified runs all three screens in one program. It owns the passive
 // trace listener, the crash-record listener and the diff watcher — the same
 // background services the standalone main TUI starts — so both workflows stay
 // live across screen switches and across editor round-trips.
-func StartUnified(g *graph.Graph, projectRoot string, endpoints []frameworks.Endpoint, config APIConfig, startScreen int) error {
-	shell := NewShell(g, projectRoot, endpoints, config, startScreen)
+func StartUnified(g *graph.Graph, projectRoot string, endpoints []frameworks.Endpoint, config APIConfig, opts ShellOptions) error {
+	shell := NewShell(g, projectRoot, endpoints, config, opts.StartScreen, opts.Flow)
 
 	var prog *tea.Program
 	eventChan := startEventDispatcher(func() *tea.Program { return prog })
@@ -396,49 +416,9 @@ func StartUnified(g *graph.Graph, projectRoot string, endpoints []frameworks.End
 		defer fileWatcher.Close()
 	}
 
-	for {
-		prog = tea.NewProgram(&shell, tea.WithAltScreen())
-		finalModel, err := prog.Run()
-		if err != nil {
-			return err
-		}
-		sm, ok := finalModel.(ShellModel)
-		if !ok {
-			return nil
-		}
-		shell = sm
-
-		// Editor round-trips: either child may request one. After the editor
-		// exits, restore state and re-run the program (both children keep
-		// everything else: selections, scroll, history, caches).
-		if shell.main.itemToOpen != nil {
-			openEditor(shell.main.itemToOpen)
-			shell.main.itemToOpen = nil
-			if shell.main.diffMgr != nil {
-				if diffs, err := shell.main.diffMgr.ScanAll(); err == nil {
-					shell.main.diffMap = diffs
-				}
-			}
-			shell.main.refreshTree()
-			continue
-		}
-		if shell.api.itemToOpen != nil {
-			openAPIEditor(shell.api.itemToOpen)
-			shell.api.itemToOpen = nil
-			continue
-		}
-		if shell.api.tempFileToOpen != "" {
-			openAPIEditor(&LocationToOpen{Path: shell.api.tempFileToOpen})
-			if shell.api.tempFileIsBody {
-				if data, err := os.ReadFile(shell.api.tempFileToOpen); err == nil {
-					shell.api.bodyInput.SetValue(string(data))
-				}
-			}
-			_ = os.Remove(shell.api.tempFileToOpen)
-			shell.api.tempFileToOpen = ""
-			shell.api.tempFileIsBody = false
-			continue
-		}
-		return nil
-	}
+	// Editor round-trips run inside the program via tea.ExecProcess, so a
+	// single run serves the whole session — no quit/restart flash.
+	prog = tea.NewProgram(&shell, tea.WithAltScreen())
+	_, err := prog.Run()
+	return err
 }

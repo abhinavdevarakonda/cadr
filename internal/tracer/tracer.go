@@ -283,9 +283,10 @@ func RunCommand(fullCmd string, opts RunOptions) error {
 
 // pipeStdout wires the child's stdout for a traced run. Without OnStdout the
 // stdout is wired straight to the terminal exactly as before. With OnStdout it
-// becomes a pipe: every line is echoed to os.Stdout (unchanged terminal
-// behaviour) and handed to the callback. The returned func joins the reader
-// goroutine and must be called after cmd.Wait.
+// becomes a pipe: every line is handed to the callback, which decides whether
+// to echo it (plain mode always; `cadr run --tui` gates echo so the alt-screen
+// TUI is never corrupted). The returned func joins the reader goroutine and
+// must be called after cmd.Wait.
 func pipeStdout(cmd *exec.Cmd, opts RunOptions) (func(), error) {
 	if opts.OnStdout == nil {
 		cmd.Stdout = os.Stdout
@@ -301,9 +302,7 @@ func pipeStdout(cmd *exec.Cmd, opts RunOptions) (func(), error) {
 		s := bufio.NewScanner(p)
 		s.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		for s.Scan() {
-			line := s.Text()
-			fmt.Println(line)
-			opts.OnStdout(line)
+			opts.OnStdout(s.Text())
 		}
 	}()
 	return func() { <-done }, nil

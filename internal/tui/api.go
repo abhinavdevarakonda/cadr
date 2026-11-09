@@ -15,7 +15,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -361,11 +360,6 @@ const (
 	TabCallGraph
 )
 
-type LocationToOpen struct {
-	Path string
-	Line int
-}
-
 type APIConfig struct {
 	DefaultURL string
 	FlaskURL   string
@@ -412,9 +406,6 @@ type APIModel struct {
 	responseScrollY      int
 	responseSearchActive bool
 	responseSearchVal    string
-	itemToOpen           *LocationToOpen
-	tempFileToOpen       string
-	tempFileIsBody       bool
 
 	// form & interactive input states
 	focusIdx       int
@@ -778,6 +769,77 @@ func (m *APIModel) getFinalURL() string {
 	return urlStr
 }
 
+// exitSearch leaves search mode and restores the full endpoint lists. The
+// highlight follows the endpoint the search had landed on, so esc/enter reads
+// as "accept and go back". searchVal is kept so `n` can still cycle matches.
+func (m *APIModel) exitSearch() {
+	if m.activeSection == 0 {
+		if len(m.filtered) > 0 && m.selectedIdx < len(m.filtered) {
+			sel := m.filtered[m.selectedIdx]
+			m.filtered = m.endpoints
+			for i, ep := range m.endpoints {
+				if ep.Method == sel.Method && ep.Path == sel.Path {
+					m.selectedIdx = i
+					break
+				}
+			}
+		} else {
+			m.filtered = m.endpoints
+		}
+		return
+	}
+	if len(m.filteredExternal) > 0 && m.selectedExternalIdx < len(m.filteredExternal) {
+		sel := m.filteredExternal[m.selectedExternalIdx]
+		m.filteredExternal = m.externalEndpoints
+		for i, ep := range m.externalEndpoints {
+			if ep.Method == sel.Method && ep.Path == sel.Path {
+				m.selectedExternalIdx = i
+				break
+			}
+		}
+	} else {
+		m.filteredExternal = m.externalEndpoints
+	}
+}
+
+// nextSearchMatch jumps to the next endpoint matching the last search query
+// (wrapped around the full list), in whichever section is active.
+func (m *APIModel) nextSearchMatch() {
+	if m.searchVal == "" {
+		return
+	}
+	q := strings.ToLower(m.searchVal)
+	match := func(ep frameworks.Endpoint) bool {
+		return strings.Contains(strings.ToLower(ep.Path), q) ||
+			strings.Contains(strings.ToLower(ep.Method), q)
+	}
+	if m.activeSection == 0 {
+		n := len(m.endpoints)
+		if n == 0 {
+			return
+		}
+		for i := 1; i <= n; i++ {
+			idx := (m.selectedIdx + i) % n
+			if match(m.endpoints[idx]) {
+				m.selectedIdx = idx
+				return
+			}
+		}
+		return
+	}
+	n := len(m.externalEndpoints)
+	if n == 0 {
+		return
+	}
+	for i := 1; i <= n; i++ {
+		idx := (m.selectedExternalIdx + i) % n
+		if match(m.externalEndpoints[idx]) {
+			m.selectedExternalIdx = idx
+			return
+		}
+	}
+}
+
 func (m *APIModel) applyFilter() {
 	if m.searchVal == "" {
 		m.filtered = m.endpoints
@@ -1130,11 +1192,7 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				case "enter":
 					if m.selectedCallGraphIdx >= 0 && m.selectedCallGraphIdx < len(nodes) {
 						node := nodes[m.selectedCallGraphIdx]
-						m.itemToOpen = &LocationToOpen{
-							Path: node.Path,
-							Line: node.Line,
-						}
-						return m, tea.Quit
+						return m, openInEditorAt(node.Path, node.Line)
 					}
 				}
 			}
@@ -1174,9 +1232,7 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if err == nil {
 					_, _ = f.WriteString(m.responseBody)
 					f.Close()
-					m.tempFileToOpen = f.Name()
-					m.tempFileIsBody = false
-					return m, tea.Quit
+					return m, openBodyInEditor(f.Name())
 				}
 				return m, nil
 			case "y":
@@ -1208,7 +1264,9 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if mainHeight < 0 {
 					mainHeight = 0
 				}
-				contentHeight := mainHeight - 2
+				// Mirrors the View's contentHeight: paneBox borders + pill
+				// breathing rows.
+				contentHeight := mainHeight - 4
 				if contentHeight < 0 {
 					contentHeight = 0
 				}
@@ -1239,6 +1297,9 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				switch key {
 				case "enter", "esc":
 					m.searchActive = false
+					// Back to the full list: the search found its target and
+					// the highlight follows it into the unfiltered view.
+					m.exitSearch()
 				case "backspace":
 					if len(m.searchVal) > 0 {
 						m.searchVal = m.searchVal[:len(m.searchVal)-1]
@@ -1276,6 +1337,8 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.selectedIdx--
 					}
 				}
+			case "n":
+				m.nextSearchMatch()
 			case "[":
 				m.activeSection = 0
 				ep := m.getCurrentEndpoint()
@@ -1370,9 +1433,7 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						if err == nil {
 							_, _ = f.WriteString(m.bodyInput.Value())
 							f.Close()
-							m.tempFileToOpen = f.Name()
-							m.tempFileIsBody = true
-							return m, tea.Quit
+							return m, openBodyInEditor(f.Name())
 						}
 					}
 				}
@@ -1453,9 +1514,7 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						if err == nil {
 							_, _ = f.WriteString(m.bodyInput.Value())
 							f.Close()
-							m.tempFileToOpen = f.Name()
-							m.tempFileIsBody = true
-							return m, tea.Quit
+							return m, openBodyInEditor(f.Name())
 						}
 					}
 					return m, nil
@@ -1474,6 +1533,17 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
+
+	case apiEditorDoneMsg:
+		// The TUI stayed alive around $EDITOR (tea.ExecProcess). A body temp
+		// file is read back into the body field and removed.
+		if msg.isBody && msg.path != "" {
+			if data, err := os.ReadFile(msg.path); err == nil {
+				m.bodyInput.SetValue(string(data))
+			}
+			_ = os.Remove(msg.path)
+		}
+		return m, nil
 
 	case responseMsg:
 		m.loading = false
@@ -1637,17 +1707,13 @@ func (m APIModel) View() string {
 			}
 		}
 	}
-	statusBar := lipgloss.NewStyle().
-		Width(m.width).
-		Border(lipgloss.NormalBorder(), true, false, false, false).
-		BorderForeground(lipgloss.Color("240")).
-		Render(helpBar)
+	statusBar := paneBox("", false, []string{helpBar}, m.width, 3)
 
 	mainHeight := m.height - lipgloss.Height(topBar) - lipgloss.Height(statusBar)
 	if mainHeight < 0 {
 		mainHeight = 0
 	}
-	contentHeight := mainHeight - 2 // account for top/bottom padding of 1
+	contentHeight := mainHeight - 4 // box borders + pill breathing rows
 	if contentHeight < 0 {
 		contentHeight = 0
 	}
@@ -1663,15 +1729,17 @@ func (m APIModel) View() string {
 		leftView = m.leftFormView(contentHeight, leftWidth-4)
 	}
 
+	rightTitle := "Response"
 	var rightView string
 	if epSelected.Framework != "external" && m.rightTab == TabCallGraph {
+		rightTitle = "Call Graph"
 		rightView = m.rightCallGraphView(contentHeight, rightWidth-4)
 	} else {
 		rightView = m.rightResponseView(contentHeight, rightWidth-4)
 	}
 
-	leftPane := paneStyle.Width(leftWidth).Render(leftView)
-	rightPane := paneStyle.Width(rightWidth).Render(rightView)
+	leftPane := paneBox("Endpoints", !m.focusRight, strings.Split(leftView, "\n"), leftWidth, contentHeight+4)
+	rightPane := paneBox(rightTitle, m.focusRight, strings.Split(rightView, "\n"), rightWidth, contentHeight+4)
 
 	mainView := lipgloss.JoinHorizontal(lipgloss.Top, leftPane, rightPane)
 
@@ -1751,7 +1819,13 @@ func (m APIModel) leftListView(height int, width int) string {
 				} else {
 					lines = append(lines, "")
 				}
-				lines = append(lines, "")
+				// Clear block separation between endpoints: a faint rule
+				// between entries (none after the last one on screen).
+				if i < start+itemsPerPage-1 && i < len(m.filtered)-1 {
+					lines = append(lines, sepLine(width))
+				} else {
+					lines = append(lines, "")
+				}
 			}
 		}
 	} else {
@@ -1834,7 +1908,11 @@ func (m APIModel) leftListView(height int, width int) string {
 				} else {
 					lines = append(lines, "")
 				}
-				lines = append(lines, "")
+				if i < start+itemsPerPage-1 && i < len(m.filteredExternal)-1 {
+					lines = append(lines, sepLine(width))
+				} else {
+					lines = append(lines, "")
+				}
 			}
 		}
 	}
@@ -2458,8 +2536,10 @@ func formatRelativeTime(t time.Time) string {
 	return t.Format("2006-01-02")
 }
 
-// neovim editor integration
-func openAPIEditor(loc *LocationToOpen) {
+// neovim editor integration. The terminal is managed by bubbletea
+// (tea.ExecProcess): the TUI stays alive around the editor — no alt-screen
+// flash on return.
+func editorCommandAt(path string, line int) *exec.Cmd {
 	editor := os.Getenv("EDITOR")
 	if editor == "" {
 		editor = os.Getenv("VISUAL")
@@ -2468,27 +2548,35 @@ func openAPIEditor(loc *LocationToOpen) {
 		}
 	}
 
-	var sttyOutput []byte
-	if runtime.GOOS != "windows" {
-		sttyOutput, _ = exec.Command("stty", "-g").Output()
-	}
-
-	var cmd *exec.Cmd
 	if strings.Contains(editor, "vim") || strings.Contains(editor, "nvim") {
-		cmd = exec.Command(editor, fmt.Sprintf("+%d", loc.Line), loc.Path)
+		return exec.Command(editor, fmt.Sprintf("+%d", line), path)
 	} else if strings.Contains(editor, "code") || strings.Contains(editor, "cursor") {
-		cmd = exec.Command(editor, "-g", fmt.Sprintf("%s:%d", loc.Path, loc.Line))
-	} else {
-		cmd = exec.Command(editor, loc.Path)
+		return exec.Command(editor, "-g", fmt.Sprintf("%s:%d", path, line))
 	}
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	_ = cmd.Run()
+	return exec.Command(editor, path)
+}
 
-	if runtime.GOOS != "windows" && len(sttyOutput) > 0 {
-		exec.Command("stty", string(sttyOutput)).Run()
-	}
+// openInEditorAt opens a source location; nothing to refresh afterwards.
+func openInEditorAt(path string, line int) tea.Cmd {
+	return tea.ExecProcess(editorCommandAt(path, line), func(err error) tea.Msg {
+		return apiEditorDoneMsg{}
+	})
+}
+
+// openBodyInEditor opens a temp file holding the request body / response;
+// when the editor exits the file is read back into the body field and removed.
+func openBodyInEditor(path string) tea.Cmd {
+	return tea.ExecProcess(editorCommandAt(path, 0), func(err error) tea.Msg {
+		return apiEditorDoneMsg{path: path, isBody: true}
+	})
+}
+
+// apiEditorDoneMsg arrives after $EDITOR exits from a tea.ExecProcess
+// round-trip. isBody marks a temp request-body/response file: read it back
+// into the body field and delete it.
+type apiEditorDoneMsg struct {
+	path   string
+	isBody bool
 }
 
 func deduplicateEndpoints(endpoints []frameworks.Endpoint) []frameworks.Endpoint {
@@ -2540,30 +2628,11 @@ func StartAPI(endpoints []frameworks.Endpoint, config APIConfig, g *graph.Graph,
 
 	for {
 		p := tea.NewProgram(&model, tea.WithAltScreen())
-		finalModel, err := p.Run()
-		if err != nil {
+		if _, err := p.Run(); err != nil {
 			return err
 		}
-		if returnedModel, ok := finalModel.(APIModel); ok {
-			model = returnedModel
-			if model.itemToOpen != nil {
-				openAPIEditor(model.itemToOpen)
-				model.itemToOpen = nil
-				continue
-			}
-			if model.tempFileToOpen != "" {
-				openAPIEditor(&LocationToOpen{Path: model.tempFileToOpen})
-				if model.tempFileIsBody {
-					if data, err := os.ReadFile(model.tempFileToOpen); err == nil {
-						model.bodyInput.SetValue(string(data))
-					}
-				}
-				_ = os.Remove(model.tempFileToOpen)
-				model.tempFileToOpen = ""
-				model.tempFileIsBody = false
-				continue
-			}
-		}
+		// Editor round-trips run inside the program via tea.ExecProcess, so a
+		// single run serves the whole session.
 		return nil
 	}
 }

@@ -205,20 +205,29 @@ func TestLogViewScroll(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		l.lines = append(l.lines, "line")
 	}
+	const rows = 4
 
-	l.scroll("j")
+	// k scrolls up (into history), unpinning from the tail
+	l.scroll("k", rows)
 	if l.follow {
-		t.Fatal("scrolling down should unpin from the bottom")
+		t.Fatal("scrolling up should unpin from the bottom")
 	}
-	l.scroll("j")
-	l.scroll("k")
-	l.scroll("k")
+	// j scrolls down (toward the tail); back at the bottom it re-follows
+	l.scroll("j", rows)
+	l.scroll("j", rows)
 	if !l.follow || l.scrollFrom != 0 {
-		t.Fatalf("scrolling back to the top should re-follow, got follow=%v scroll=%d", l.follow, l.scrollFrom)
+		t.Fatalf("scrolling back down should re-follow, got follow=%v scroll=%d", l.follow, l.scrollFrom)
 	}
 
-	l.scroll("j")
-	l.scroll("G")
+	// scrolling up is clamped to the start of the log — no runaway SCROLLED
+	for i := 0; i < 50; i++ {
+		l.scroll("k", rows)
+	}
+	if l.scrollFrom != len(l.lines)-rows {
+		t.Fatalf("scrollFrom should clamp to %d, got %d", len(l.lines)-rows, l.scrollFrom)
+	}
+
+	l.scroll("G", rows)
 	if !l.follow || l.scrollFrom != 0 {
 		t.Fatalf("G should jump back to the tail, got follow=%v scroll=%d", l.follow, l.scrollFrom)
 	}

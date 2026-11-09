@@ -11,7 +11,9 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/abhinavdevarakonda/cadr/internal/agents"
 	"github.com/abhinavdevarakonda/cadr/internal/analyzer"
@@ -25,6 +27,7 @@ import (
 	"github.com/abhinavdevarakonda/cadr/internal/toolwrap"
 	"github.com/abhinavdevarakonda/cadr/internal/tracer"
 	"github.com/abhinavdevarakonda/cadr/internal/tui"
+	"github.com/charmbracelet/x/term"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 )
 
@@ -248,9 +251,14 @@ func main() {
 			cmdIdx = 4
 		}
 
+		// --tui opts in to running the app and the unified TUI in this
+		// terminal. Without it (the default), cadr run stays a raw terminal
+		// command that forwards events to a TUI listening elsewhere.
+		runTUI, runArgs := parseRunArgs(os.Args[cmdIdx:])
+
 		var cmdStr string
-		if len(os.Args) > cmdIdx {
-			cmdStr = strings.Join(os.Args[cmdIdx:], " ")
+		if len(runArgs) > 0 {
+			cmdStr = strings.Join(runArgs, " ")
 		} else {
 			var cfgLang string
 			cmdStr, cfgLang = loadDefaultRunCmd(".")
@@ -260,77 +268,21 @@ func main() {
 		}
 
 		if cmdStr == "" {
-			fmt.Println("Usage: cadr run [-l <language>] [<command>]")
+			fmt.Println("Usage: cadr run [-l <language>] [--tui] [<command>]")
 			fmt.Println("Error: No command specified, and no 'run_cmd' found in cadr.yaml.")
 			return
 		}
 
-		// We don't need a callback here because the tracer itself
-		// (if it's our py_trace) will connect to the local socket
-		// server started by 'cadr flow'.
-		// Capture the child's stderr for crash records and forward them to a TUI
-		// listening on the socket (`cadr .` in another terminal) — the TUI only
-		// receives events otherwise, so it could never mark a failure.
-		serverLog := startServerLog(cmdStr)
-		if serverLog != nil {
-			defer serverLog.Close()
+		if runTUI && !stdinIsTTY() {
+			fmt.Fprintln(os.Stderr, "cadr: --tui needs a terminal; running in plain mode")
+			runTUI = false
 		}
-		diag := tracer.NewDiagnostics()
-		sender := tracer.NewDiagSender(tracer.LoadConfig("."))
-		defer sender.Close()
-		inCrash := false
-		lastSig := ""
-		// A crash record grows as its stack arrives (message, then frames), so send
-		// the whole current list whenever its shape changes; the TUI's handler is
-		// idempotent.
-		forward := func() {
-			errs := diag.Errors()
-			if len(errs) == 0 {
-				return
-			}
-			sig := fmt.Sprintf("%d", len(errs))
-			for _, e := range errs {
-				sig += fmt.Sprintf("|%s|%s|%s:%d|%d", e.Kind, e.Message, e.Fn, e.Line, len(e.Frames))
-			}
-			if sig == lastSig {
-				return
-			}
-			lastSig = sig
-			sender.Send(errs)
+
+		if runTUI {
+			runWithTUI(cmdStr, langOverride)
+			return
 		}
-		onDiag := func(line string) {
-			diag.Add(line)
-			fmt.Fprintln(os.Stderr, line) // keep showing the app's own output
-			if serverLog != nil {
-				fmt.Fprintln(serverLog, line) // tee for the TUI's logs screen
-			}
-			if tracer.LooksLikeCrash(line) {
-				inCrash = true
-			}
-			if inCrash {
-				forward()
-			}
-		}
-		if err := tracer.RunCommand(cmdStr, tracer.RunOptions{
-			LangOverride: langOverride,
-			OnEvent: func(e tracer.Event) {
-				// Fallback: If socket fails, we still see something here
-				fmt.Fprintf(os.Stderr, " [TRACE FALLBACK] %s\n", e.Name)
-			},
-			OnDiagnostic: onDiag,
-			// Stdout is not a trace channel, but request logs from frameworks
-			// like gin land here; tee them so the logs screen sees them too.
-			OnStdout: func(line string) {
-				if serverLog != nil {
-					fmt.Fprintln(serverLog, line)
-				}
-			},
-		}); err != nil {
-			forward()
-			fmt.Printf("Error: %v\n", err)
-			os.Exit(1)
-		}
-		forward()
+		runPlain(cmdStr, langOverride)
 
 	case "rec":
 		var langOverride string
@@ -540,7 +492,8 @@ func startUnifiedTUI(path string) {
 // startUnifiedTUIAt is startUnifiedTUI with a pre-built graph.
 func startUnifiedTUIAt(g *graph.Graph, path string) {
 	cfg := loadAPIConfig(path)
-	if err := tui.StartUnified(g, path, loadEndpointsForTUI(path), cfg, tui.ScreenMain); err != nil {
+	opts := tui.ShellOptions{StartScreen: tui.ScreenMain}
+	if err := tui.StartUnified(g, path, loadEndpointsForTUI(path), cfg, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "cadr: %v\n", err)
 		os.Exit(1)
 	}
@@ -574,4 +527,196 @@ func startServerLog(cmd string) *os.File {
 	}
 	fmt.Fprintf(f, "$ cadr run %s\n", cmd)
 	return f
+}
+
+// stdinIsTTY reports whether the process is attached to a terminal (a real
+// ioctl check — /dev/null is a char device but not a terminal).
+func stdinIsTTY() bool {
+	return term.IsTerminal(os.Stdin.Fd())
+}
+
+// parseRunArgs splits the args after `cadr run [flags]` into the --tui flag
+// and the command to run.
+func parseRunArgs(args []string) (runTUI bool, rest []string) {
+	for _, a := range args {
+		if a == "--tui" {
+			runTUI = true
+			continue
+		}
+		rest = append(rest, a)
+	}
+	return runTUI, rest
+}
+
+// runPlain is the classic `cadr run`: the app's output goes straight to this
+// terminal while trace events and crash records are forwarded over the socket
+// to a TUI listening in another terminal/pane.
+func runPlain(cmdStr, langOverride string) {
+	serverLog := startServerLog(cmdStr)
+	if serverLog != nil {
+		defer serverLog.Close()
+	}
+	diag := tracer.NewDiagnostics()
+	sender := tracer.NewDiagSender(tracer.LoadConfig("."))
+	defer sender.Close()
+	inCrash := false
+	lastSig := ""
+	// A crash record grows as its stack arrives (message, then frames), so send
+	// the whole current list whenever its shape changes; the TUI's handler is
+	// idempotent.
+	forward := func() {
+		errs := diag.Errors()
+		if len(errs) == 0 {
+			return
+		}
+		sig := fmt.Sprintf("%d", len(errs))
+		for _, e := range errs {
+			sig += fmt.Sprintf("|%s|%s|%s:%d|%d", e.Kind, e.Message, e.Fn, e.Line, len(e.Frames))
+		}
+		if sig == lastSig {
+			return
+		}
+		lastSig = sig
+		sender.Send(errs)
+	}
+	onDiag := func(line string) {
+		diag.Add(line)
+		fmt.Fprintln(os.Stderr, line) // keep showing the app's own output
+		if serverLog != nil {
+			fmt.Fprintln(serverLog, line) // tee for the TUI's logs screen
+		}
+		if tracer.LooksLikeCrash(line) {
+			inCrash = true
+		}
+		if inCrash {
+			forward()
+		}
+	}
+	if err := tracer.RunCommand(cmdStr, tracer.RunOptions{
+		LangOverride: langOverride,
+		OnEvent: func(e tracer.Event) {
+			// Fallback: If socket fails, we still see something here
+			fmt.Fprintf(os.Stderr, " [TRACE FALLBACK] %s\n", e.Name)
+		},
+		OnDiagnostic: onDiag,
+		// Stdout is not a trace channel, but request logs from frameworks
+		// like gin land here; echo to the terminal and tee them so the logs
+		// screen sees them too.
+		OnStdout: func(line string) {
+			fmt.Println(line)
+			if serverLog != nil {
+				fmt.Fprintln(serverLog, line)
+			}
+		},
+	}); err != nil {
+		forward()
+		fmt.Printf("Error: %v\n", err)
+		os.Exit(1)
+	}
+	forward()
+}
+
+// runWithTUI is `cadr run --tui`: the app and the unified TUI share this
+// terminal. The TUI opens in live Flow mode, the app's logs land on screen 3,
+// and quitting the TUI (q) returns to raw terminal output while the app keeps
+// running until it exits on its own or ctrl-c stops it.
+func runWithTUI(cmdStr, langOverride string) {
+	result, err := analyzer.Analyze(".")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cadr: could not analyze project (%v) — running in plain mode\n", err)
+		runPlain(cmdStr, langOverride)
+		return
+	}
+
+	serverLog := startServerLog(cmdStr)
+	if serverLog != nil {
+		defer serverLog.Close()
+	}
+	diag := tracer.NewDiagnostics()
+	sender := tracer.NewDiagSender(tracer.LoadConfig("."))
+	defer sender.Close()
+
+	// Terminal echo is suspended while the TUI owns the screen (it would
+	// corrupt the alt view); the logs screen shows the same lines from the
+	// tee'd file. Echo resumes when the TUI quits.
+	var echoGate atomic.Bool
+	echoGate.Store(false)
+
+	inCrash := false
+	lastSig := ""
+	forward := func() {
+		errs := diag.Errors()
+		if len(errs) == 0 {
+			return
+		}
+		sig := fmt.Sprintf("%d", len(errs))
+		for _, e := range errs {
+			sig += fmt.Sprintf("|%s|%s|%s:%d|%d", e.Kind, e.Message, e.Fn, e.Line, len(e.Frames))
+		}
+		if sig == lastSig {
+			return
+		}
+		lastSig = sig
+		// Over the socket: the shell's own listener picks this up (and any
+		// other TUI listening elsewhere).
+		sender.Send(errs)
+	}
+	onDiag := func(line string) {
+		diag.Add(line)
+		if echoGate.Load() {
+			fmt.Fprintln(os.Stderr, line)
+		}
+		if serverLog != nil {
+			fmt.Fprintln(serverLog, line)
+		}
+		if tracer.LooksLikeCrash(line) {
+			inCrash = true
+		}
+		if inCrash {
+			forward()
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		// Give the TUI's trace listener a moment to bind before the app
+		// starts dialing it (same pattern as StartMonitor).
+		time.Sleep(250 * time.Millisecond)
+		done <- tracer.RunCommand(cmdStr, tracer.RunOptions{
+			LangOverride: langOverride,
+			OnEvent: func(e tracer.Event) {
+				// Fallback when the socket is unavailable.
+				if echoGate.Load() {
+					fmt.Fprintf(os.Stderr, " [TRACE FALLBACK] %s\n", e.Name)
+				}
+			},
+			OnDiagnostic: onDiag,
+			OnStdout: func(line string) {
+				if echoGate.Load() {
+					fmt.Println(line)
+				}
+				if serverLog != nil {
+					fmt.Fprintln(serverLog, line)
+				}
+			},
+		})
+	}()
+
+	if err := tui.StartUnified(result.Graph, ".", loadEndpointsForTUI("."), loadAPIConfig("."), tui.ShellOptions{
+		StartScreen: tui.ScreenMain,
+		Flow:        true,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "cadr: %v\n", err)
+	}
+	echoGate.Store(true)
+
+	// Quitting the TUI does not stop the app: keep waiting for it and show
+	// raw output until it finishes (ctrl-c now reaches it as SIGINT).
+	fmt.Fprintln(os.Stderr, "cadr: TUI closed — app still running, raw output below (ctrl-c to stop)")
+	runErr := <-done
+	forward()
+	if runErr != nil {
+		fmt.Printf("Error: %v\n", runErr)
+		os.Exit(1)
+	}
 }
