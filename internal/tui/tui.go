@@ -124,6 +124,11 @@ type Model struct {
 	selfNs      map[int64]int64
 	ctxStack    map[string][]int
 
+	// sectionMuted is set by the unified shell when another section owns the
+	// keyboard: the cursor stays put but its loud selection bar is quieted, so
+	// exactly one panel reads as focused.
+	sectionMuted bool
+
 	// Search & QoL
 	searching   bool
 	searchText  string
@@ -133,9 +138,13 @@ type Model struct {
 	showHelp    bool
 
 	// Status bar info (computed once)
-	languages   string
+	languages   string // file extensions in play ("go, js, py"); empty when none
 	funcCount   int
 	projectPath string
+
+	// liveProbe samples whether a traced app is connected to the listener this
+	// TUI owns. Nil means "no live signal" (no dot, no word).
+	liveProbe func() bool
 
 	// Diff tracking
 	projectRoot string
@@ -206,29 +215,18 @@ func NewModel(g *graph.Graph, projectRoot string) Model {
 		}
 	}
 
-	// Compute stats for status bar
+	// Compute stats for the identity row. Languages are shown as the file
+	// extensions themselves so the row stays short and tells you exactly which
+	// file kinds the project has.
 	langSet := make(map[string]bool)
 	for _, n := range g.Nodes {
 		if n.Type == graph.FunctionNode {
 			m.funcCount++
 		}
 		if n.Type == graph.FileNode {
-			ext := filepath.Ext(n.Name)
-			switch ext {
-			case ".py":
-				langSet["Python"] = true
-			case ".go":
-				langSet["Go"] = true
-			case ".js":
-				langSet["JavaScript"] = true
-			case ".ts":
-				langSet["TypeScript"] = true
-			case ".rb":
-				langSet["Ruby"] = true
-			case ".rs":
-				langSet["Rust"] = true
-			case ".java":
-				langSet["Java"] = true
+			switch ext := filepath.Ext(n.Name); ext {
+			case ".go", ".py", ".js", ".ts", ".rb", ".rs", ".java":
+				langSet[strings.TrimPrefix(ext, ".")] = true
 			}
 		}
 	}
@@ -238,9 +236,6 @@ func NewModel(g *graph.Graph, projectRoot string) Model {
 	}
 	sort.Strings(langs)
 	m.languages = strings.Join(langs, ", ")
-	if m.languages == "" {
-		m.languages = "Unknown"
-	}
 
 	// Expand root directory by default (often ".")
 	m.expanded["."] = true
@@ -1559,55 +1554,113 @@ func (m Model) View() string {
 	if m.width == 0 {
 		return "Initializing..."
 	}
-	// 1. Title bar. The path is clipped so a long project can never push the bar
-	// past the terminal width (which used to clip it entirely).
-	pathBudget := m.width - len("cadr | ") - 1
-	if pathBudget < 12 {
-		pathBudget = 12
-	}
-	title := faintStyle.Render("cadr") + faintStyle.Render(" | ") +
-		textStyle.Render(fitLine("project: "+m.projectPath, pathBudget))
-	topBar := lipgloss.NewStyle().
-		Width(m.width).
-		Border(lipgloss.NormalBorder(), false, false, true, false).
-		BorderForeground(lipgloss.Color("240")).
-		Render(title)
-
-	// calculate remaining pane height
-	paneHeight := m.height - lipgloss.Height(topBar) - 7 // boxed bottom bar (3) + box borders + pill breathing rows (4)
-	if paneHeight < 0 {
-		paneHeight = 0
-	}
-	// The error footer occupies the last row of the right pane, so its content gets
-	// one fewer row (the left pane keeps the full height, keeping the panes aligned).
-	paneContent := paneHeight
-	if m.errText != "" && paneHeight > 0 {
-		paneContent = paneHeight - 1
+	if m.showHelp {
+		return m.helpOverlay()
 	}
 
-	halfWidth := m.width / 2
-	rightWidth := m.width - halfWidth
-	contentWidth := halfWidth - 4
-	if contentWidth < 10 {
-		contentWidth = 10
-	}
-	rightContentWidth := rightWidth - 4
-	if rightContentWidth < 10 {
-		rightContentWidth = 10
-	}
-	clipStyle := lipgloss.NewStyle().MaxWidth(contentWidth)
+	rects := workbench(m.width, m.height, false)
+	identity := panel("cadr", false, []string{identityLine(m.identityInfo(), panelContentWidth(rects.Identity.W))}, rects.Identity.W, rects.Identity.H)
+	tree := panel("Structure", m.focus == 0,
+		m.treeLines(rects.Left1.W-3, rects.Left1.H-2), rects.Left1.W, rects.Left1.H)
+	content := panel(rightPaneTitle(m.rightMode, m.impactCallees), m.focus == 1,
+		m.contentLines(rects.Content.W-3, rects.Content.H-2), rects.Content.W, rects.Content.H)
 
-	// 2. Left Pane (Structure) — the pane title lives on the box border
-	// (paneBox below), so content starts right away.
-	leftLines := make([]string, 0, paneHeight)
+	leftCol := lipgloss.JoinVertical(lipgloss.Top, identity, tree)
+	return lipgloss.JoinVertical(lipgloss.Top,
+		lipgloss.JoinHorizontal(lipgloss.Top, leftCol, content),
+		m.statusRow())
+}
+
+// statusRow is the one full-width row under the panels: the focused panel's
+// keys on the left, trace state on the right. While a search owns the keyboard
+// the prompt takes the row.
+func (m Model) statusRow() string {
+	if m.searching {
+		prompt := lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Bold(true).Render("/ " + m.searchText)
+		return statusLine(prompt, "", m.width)
+	}
+	return statusLine(faintStyle.Render(clipHelp(m.keysLine(), m.width-2)), m.traceState(), m.width)
+}
+
+// keysLine lists the keys that act on the focused panel.
+func (m Model) keysLine() string {
+	var parts []string
+	if m.focus == 0 {
+		parts = []string{"j/k move", "h/l fold", "enter open", "i preview", "/ search"}
+	} else {
+		switch m.rightMode {
+		case ModeFlow:
+			parts = []string{"j/k scroll", "H/L scrub", "f follow", "t mode", "i tree"}
+		case ModeImpact:
+			parts = []string{"j/k select", "enter open", "space callees", "t mode", "i tree"}
+		default:
+			parts = []string{"j/k scroll", "t mode", "i tree"}
+		}
+	}
+	return strings.Join(parts, " | ")
+}
+
+// traceState is the right half of the status row: live/paused plus the hit
+// counter when the terminal is wide enough for it.
+func (m Model) traceState() string {
+	if len(m.history) == 0 {
+		return ""
+	}
+	var state string
+	if m.isLive {
+		state = lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Bold(true).Render("LIVE")
+	} else {
+		state = lipgloss.NewStyle().Foreground(lipgloss.Color("208")).Bold(true).Render("PAUSED")
+	}
+	if m.width >= 80 {
+		state += " " + faintStyle.Render(fmt.Sprintf("Hit %d/%d", m.playhead+1, len(m.history)))
+	}
+	return state
+}
+
+// identityInfo is the structure section's identity row: the project name, its
+// function count, the extensions in play and the live signal.
+func (m Model) identityInfo() identityInfo {
+	info := identityInfo{
+		Name:  m.projectName(),
+		Extra: m.languages,
+		Live:  liveState(m.liveProbe),
+	}
+	if m.funcCount > 0 {
+		info.Counts = fmt.Sprintf("%d fn", m.funcCount)
+	}
+	return info
+}
+
+// projectName is the directory name the identity row leads with.
+func (m Model) projectName() string {
+	if m.projectPath != "" {
+		return m.projectPath
+	}
+	if root := strings.TrimSuffix(m.projectRoot, string(filepath.Separator)); root != "" {
+		return filepath.Base(root)
+	}
+	return "."
+}
+
+// cursorFocused reports whether the tree cursor paints its selection bar.
+func (m Model) cursorFocused() bool { return m.focus == 0 && !m.sectionMuted }
+
+// contentFocused reports whether the content panel paints its selection bar.
+func (m Model) contentFocused() bool { return m.focus == 1 && !m.sectionMuted }
+
+// treeLines renders the structure tree into exactly height rows of width cells.
+func (m *Model) treeLines(width, height int) []string {
+	clipStyle := lipgloss.NewStyle().MaxWidth(width)
+	leftLines := make([]string, 0, height)
 
 	start := 0
-	if paneHeight > 4 && len(m.items) > paneHeight-4 {
-		if m.selected > paneHeight/2 {
-			start = m.selected - paneHeight/2
+	if height > 0 && len(m.items) > height {
+		if m.selected > height/2 {
+			start = m.selected - height/2
 		}
-		if start+paneHeight-4 > len(m.items) {
-			start = len(m.items) - (paneHeight - 4)
+		if start+height > len(m.items) {
+			start = len(m.items) - height
 		}
 		if start < 0 {
 			start = 0
@@ -1618,7 +1671,7 @@ func (m Model) View() string {
 		leftLines = append(leftLines, clipStyle.Render("  "+faintStyle.Render("No source files found")))
 	}
 
-	for i := start; i < len(m.items) && i < start+paneHeight-2; i++ {
+	for i := start; i < len(m.items) && len(leftLines) < height; i++ {
 		item := m.items[i]
 		indentStr := strings.Repeat("  ", item.Depth)
 
@@ -1711,12 +1764,12 @@ func (m Model) View() string {
 		}
 		plainLeft := indentStr + icon + displayName
 		leftWidth := lipgloss.Width(plainLeft)
-		if leftWidth > contentWidth {
-			leftWidth = contentWidth
+		if leftWidth > width {
+			leftWidth = width
 		}
 
 		var line string
-		isSelected := (i == m.selected && m.focus == 0)
+		isSelected := i == m.selected && m.cursorFocused()
 
 		if item.ShowBadge {
 			age := item.DiffAge
@@ -1727,7 +1780,7 @@ func (m Model) View() string {
 			badgeWidth := lipgloss.Width(badgePlain)
 
 			// Space for dotted connector
-			avail := contentWidth - leftWidth - badgeWidth
+			avail := width - leftWidth - badgeWidth
 			if avail < 1 {
 				avail = 1
 			}
@@ -1740,7 +1793,7 @@ func (m Model) View() string {
 			if isSelected {
 				// FULL SOLID WHITE BAR: unstyled text so background color is never canceled mid-line
 				row := plainLeft + connector + badgePlain
-				padLen := contentWidth - lipgloss.Width(row)
+				padLen := width - lipgloss.Width(row)
 				if padLen > 0 {
 					row += strings.Repeat(" ", padLen)
 				}
@@ -1759,7 +1812,7 @@ func (m Model) View() string {
 				line = styledLeft + styledConnector + styledBadge
 			}
 		} else {
-			padLen := contentWidth - leftWidth
+			padLen := width - leftWidth
 			if padLen < 0 {
 				padLen = 0
 			}
@@ -1779,23 +1832,34 @@ func (m Model) View() string {
 		leftLines = append(leftLines, clipStyle.Render(line))
 	}
 
-	if len(leftLines) > paneHeight {
-		leftLines = leftLines[:paneHeight]
+	if len(leftLines) > height {
+		leftLines = leftLines[:height]
 	}
-	for len(leftLines) < paneHeight {
+	for len(leftLines) < height {
 		leftLines = append(leftLines, "")
 	}
-	leftPane := paneBox("Structure", m.focus == 0, leftLines, halfWidth, paneHeight+4)
 
-	// 3. Right pane
+	return leftLines
+}
+
+// contentLines renders the content panel body (preview / impact / flow) into
+// exactly height rows, reserving the last row for the crash footer.
+func (m *Model) contentLines(width, height int) []string {
+	paneHeight := height
+	paneContent := height
+	if m.errText != "" && paneHeight > 0 {
+		paneContent = paneHeight - 1
+	}
+	rightContentWidth := width
+	clipStyle := lipgloss.NewStyle().MaxWidth(width)
 	rightLines := make([]string, 0, paneHeight)
 
 	if m.rightMode == ModePreview {
-		previewLines := m.renderPreview(rightContentWidth, paneContent-2)
+		previewLines := m.renderPreview(rightContentWidth, paneContent)
 		rightLines = append(rightLines, previewLines...)
 	} else if m.rightMode == ModeFlow {
 		groups := m.flowGroups()
-		visibleCount := paneContent - 2
+		visibleCount := paneContent
 		if visibleCount < 1 {
 			visibleCount = 1
 		}
@@ -1843,8 +1907,8 @@ func (m Model) View() string {
 				if sig != "" {
 					line3 = "  " + faintStyle.Italic(true).Render(sig)
 				}
-				if i == m.rightSelected && m.focus == 1 {
-					padLen := contentWidth - lipgloss.Width(line1)
+				if i == m.rightSelected && m.contentFocused() {
+					padLen := rightContentWidth - lipgloss.Width(line1)
 					if padLen < 0 {
 						padLen = 0
 					}
@@ -1876,109 +1940,67 @@ func (m Model) View() string {
 	if paneContent < paneHeight {
 		rightLines = append(rightLines, errStyle.Render("✗ "+fitLine(m.errText, rightContentWidth-3)))
 	}
-	rightPane := paneBox(rightPaneTitle(m.rightMode, m.impactCallees), m.focus == 1, rightLines, rightWidth, paneHeight+4)
 
-	// 4. Bottom Bar
-	panes := lipgloss.JoinHorizontal(lipgloss.Top, leftPane, rightPane)
+	return rightLines
+}
 
-	// Neovim-style status bar: path │ language │ functions │ mode  [trace info on right]
-	sep := faintStyle.Render(" │ ")
-
-	// Left side: project info
-	modeName := "Preview"
-	switch m.rightMode {
-	case ModeImpact:
-		if !m.impactCallees {
-			modeName = "Callers"
-		} else {
-			modeName = "Callees"
-		}
-	case ModeFlow:
-		modeName = "Flow"
+// helpOverlay is the `?` card: the key map on a raised panel over the workbench.
+func (m Model) helpOverlay() string {
+	// Sections are flattened to rendered rows so the card can be trimmed to
+	// the terminal height without cutting a section header from its rule.
+	rows := []string{}
+	add := func(lines ...string) { rows = append(rows, lines...) }
+	header := func(title string) {
+		add(strings.Split(headerStyle.Width(40).Render(title), "\n")...)
 	}
-	statusPathBudget := m.width / 3
-	if statusPathBudget < 12 {
-		statusPathBudget = 12
-	}
-	statusLeft := " " + textStyle.Render(fitLine(m.projectPath, statusPathBudget)) + sep +
-		lipgloss.NewStyle().Foreground(brightYellow).Render(m.languages)
-
-	if m.width >= 70 {
-		statusLeft += sep + faintStyle.Render(fmt.Sprintf("%d functions", m.funcCount))
+	key := func(k, desc string) {
+		add("  " + funcStyle.Render(k) + faintStyle.Render("  "+desc))
 	}
 
-	statusLeft += sep + lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Render(modeName)
+	header("Keybindings")
+	add("")
+	key("j/k", "move up/down")
+	key("ctrl+j/k", "jump 5")
+	key("h/l", "collapse/expand")
+	key("i", "toggle focus")
+	key("enter", "open in editor")
+	key("t / tab", "cycle mode (Preview/Impact/Flow)")
+	key("space", "toggle callers/callees or live")
+	key("/", "search")
+	key("c", "collapse/restore")
+	key("g g / G", "top / bottom")
+	add("")
+	header("Panels")
+	add("")
+	key("1", "focus the structure panel")
+	key("2", "focus the endpoints panel")
+	key("3", "open the logs page")
+	add("")
+	header("Trace Controls")
+	add("")
+	key("H/L", "scrub history")
+	key("f", "follow mode")
+	add("")
+	add(faintStyle.Render("       press ? to close"))
 
-	// Right side: trace status (if active)
-	statusRight := ""
-	if len(m.history) > 0 {
-		if m.isLive {
-			statusRight = lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Bold(true).Render("LIVE")
-		} else {
-			statusRight = lipgloss.NewStyle().Foreground(lipgloss.Color("208")).Bold(true).Render("PAUSED")
-		}
-		if m.width >= 80 {
-			statusRight += " " + faintStyle.Render(fmt.Sprintf("Hit %d/%d", m.playhead+1, len(m.history)))
-		}
-	}
-	var footerStr string
-	if m.searching {
-		footerStr = lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Bold(true).Render(" / ") + m.searchText + " "
-	} else {
-		// Pad between left and right. paneBox adds one padding cell per side,
-		// so the usable width is width-4.
-		gap := m.width - 4 - lipgloss.Width(statusLeft) - lipgloss.Width(statusRight) - 1
-		if gap < 1 {
-			gap = 1
-		}
-		footerStr = statusLeft + strings.Repeat(" ", gap) + statusRight
-	}
-
-	// MaxWidth is the safety net: the bar can never force the layout wider than the
-	// terminal, which is what used to clip the title bar.
-	bottomBar := paneBox("", false, []string{footerStr}, m.width, 3)
-	// 5. Help overlay
-	if m.showHelp {
-		helpContent := []string{
-			headerStyle.Width(40).Render("Keybindings"),
-			"",
-			"  " + funcStyle.Render("j/k") + faintStyle.Render("         move up/down"),
-			"  " + funcStyle.Render("ctrl+j/k") + faintStyle.Render("    jump 5"),
-			"  " + funcStyle.Render("h/l") + faintStyle.Render("         collapse/expand"),
-			"  " + funcStyle.Render("i") + faintStyle.Render("           toggle focus"),
-			"  " + funcStyle.Render("enter") + faintStyle.Render("       open in editor"),
-			"  " + funcStyle.Render("t / tab") + faintStyle.Render("     cycle mode (Preview/Impact/Flow)"),
-			"  " + funcStyle.Render("space") + faintStyle.Render("       toggle callers/callees or live"),
-			"  " + funcStyle.Render("/") + faintStyle.Render("           search"),
-			"  " + funcStyle.Render("c") + faintStyle.Render("           collapse/restore"),
-			"  " + funcStyle.Render("g g / G") + faintStyle.Render("     top / bottom"),
-			"",
-			headerStyle.Width(40).Render("Screens"),
-			"",
-			"  " + funcStyle.Render("1") + faintStyle.Render("           main (structure / flow)"),
-			"  " + funcStyle.Render("2") + faintStyle.Render("           api explorer"),
-			"  " + funcStyle.Render("3") + faintStyle.Render("           server logs"),
-			"",
-			headerStyle.Width(40).Render("Trace Controls"),
-			"",
-			"  " + funcStyle.Render("H/L") + faintStyle.Render("         scrub history"),
-			"  " + funcStyle.Render("f") + faintStyle.Render("           follow mode"),
-			"",
-			faintStyle.Render("       press ? to close"),
-		}
-		helpBox := lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color("240")).
-			Padding(1, 2).
-			Background(lipgloss.Color("235")).
-			Render(lipgloss.JoinVertical(lipgloss.Left, helpContent...))
-
-		// Center the overlay
-		overlay := lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, helpBox)
-		return overlay
+	// A short terminal cannot hold the whole card: keep the top rows and pin
+	// the close hint to the last one instead of overflowing the screen.
+	if maxRows := m.height - 4; len(rows) > maxRows && maxRows > 0 {
+		rows = rows[:maxRows]
+		rows[maxRows-1] = faintStyle.Render("       press ? to close")
 	}
 
-	return lipgloss.JoinVertical(lipgloss.Top, topBar, panes, bottomBar)
+	// The card wears the same sharp square border as every panel: one border
+	// family, no rounded exceptions.
+	helpBox := lipgloss.NewStyle().
+		Border(lipgloss.NormalBorder()).
+		BorderForeground(lipgloss.Color("240")).
+		Padding(1, 2).
+		Background(lipgloss.Color("235")).
+		Render(strings.Join(rows, "\n"))
+
+	// Center the overlay
+	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, helpBox)
 }
 
 // rightPaneTitle is the chip title for the right pane's current mode.
@@ -2118,6 +2140,7 @@ func StartMonitor(g *graph.Graph, target string, projectRoot string) error {
 		os.Exit(1)
 	}
 	defer listener.Close()
+	m.liveProbe = func() bool { return listener.Active() > 0 }
 
 	monitorWatcher, _ := diff.StartWatcher(m.projectRoot, func() {
 		if prog != nil {

@@ -28,9 +28,11 @@ cadr displays a real-time map of your codebase's execution flow directly in the 
 - [Overview](#overview)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
+- [Unified Shell](#unified-shell)
 - [Command Cheat Sheet](#command-cheat-sheet)
 - [TUI Controls & Navigation](#tui-controls--navigation)
 - [Language Support](#language-support)
+- [Configuration](#configuration)
 - [cadr api (API Explorer)](#cadr-api-api-explorer)
 - [cadr MCP Server (AI Agents)](#cadr-mcp-server-ai-agents)
 - [Known Limitations](#known-limitations)
@@ -66,7 +68,7 @@ go install github.com/abhinavdevarakonda/cadr/cmd/cadr@latest
 <details>
 <summary><b>Build from Source (Linux / macOS)</b></summary>
 
-Requires Go 1.22+ and a C compiler (`gcc` or `clang`) for Tree-sitter CGO bindings:
+Requires Go 1.26+ and a C compiler (`gcc` or `clang`) for Tree-sitter CGO bindings:
 
 ```bash
 git clone https://github.com/abhinavdevarakonda/cadr.git
@@ -97,7 +99,7 @@ In your repository root:
 ```bash
 cadr . 
 ```
-The left pane renders your codebase structure. The right pane listens for incoming trace events, as well as some static information like callers and callees.
+The structure panel renders your codebase tree; the content panel shows live events (Preview / Impact / Flow). The same page also holds the endpoint panel, and `3` opens the server logs — see [Unified Shell](#unified-shell).
 
 ### 2. Run and Trace an Application
 In a separate terminal (or background process):
@@ -120,13 +122,56 @@ Runs the command and saves structured trace events to `.cadr/traces/` for queryi
 
 ---
 
+## Unified Shell
+
+`cadr .` starts one process with one paneled workbench page. The numbers in the panel borders are the keys that focus them. Everything stays live in parallel: trace events keep landing, and a request sent from the endpoint panel updates the Flow view in the background.
+
+| Panel / page | Key | Content |
+| :--- | :--- | :--- |
+| `cadr` | — | Identity row: `project · section state · ● live` |
+| `[1]-Structure` | `1` | Codebase tree (impact / flow markers) |
+| `[2]-Endpoints` | `2` | Endpoint list (one line per route, a second faint line only when that route has hits), or `Request Builder` on the form screen |
+| `[0]-Preview` | — | Content panel of the focused section: Preview / Impact / Flow, or Response / Call Graph |
+| `[3]-Logs` | `3` | Tail of `.cadr/cache/server.log`, written by `cadr run` |
+
+Notes:
+
+1. `1` focuses the structure panel, `2` focuses the endpoints panel, `3` opens the logs page. `1` and `2` never reflow the layout — only the accent border moves. While the TUI is in search or form editing, the digits are typed as text.
+2. The identity row starts with the project directory name, then the focused section's state: `myproj · 210 fn ● live · go, js, py` on `1`, `myproj · 9 ep ● live · http://localhost:8080` on `2`, `myproj · ● live · cadr run "go run ."` on the logs page. Languages are file extensions. The row is clipped from the right: languages/URL first, then the project name; the counts and the live dot never drop.
+3. The live dot means a traced app is connected to the listener (`cadr run`, `cadr rec`): `● live` while it runs, `○ offline` after it exits. Standalone `cadr api` has no listener, so it shows no dot.
+4. `?` shows the full keybinding overlay.
+5. On the logs page, `j` / `k` scroll and `G` re-pins to the bottom. New lines are followed live.
+6. The standalone `cadr api` command still works. It renders the same panels without the numbers (there is no other panel to focus).
+
+### cadr run --tui
+
+By default `cadr run` is plain: the app runs in your terminal and streams events to a TUI in another terminal or pane. `--tui` runs both in one terminal:
+
+```bash
+cadr run --tui "go run ."
+```
+
+1. The unified TUI opens first, the app starts a moment later, and Flow events arrive live in the content panel.
+2. The app's stdout and stderr are tee'd to `.cadr/cache/server.log`, which the logs page (`3`) tails.
+3. `q` closes the TUI without stopping the app. Raw terminal output resumes and `cadr run` keeps running; `Ctrl+c` reaches the app as SIGINT after the TUI is closed.
+4. Without a real TTY (piped output, CI), cadr prints a note and falls back to plain mode.
+
+---
+
 ## Command Cheat Sheet
 
 ```text
-cadr .                  Start the live TUI dashboard in the current directory
+cadr .                  Start the live TUI dashboard in the current directory (panels: 1 structure, 2 endpoints; 3 opens logs)
 cadr run "<cmd>"        Execute and live-stream traces to the cadr TUI
+cadr run --tui "<cmd>"  Run the app and the TUI in one terminal
 cadr rec "<cmd>"        Execute and record trace session to .cadr/traces/
 cadr api                Launch the terminal API Explorer
+cadr api add <METHOD> <URL> --name <NAME>  Register an external (global) endpoint
+cadr api list [--local] Register codebase (--local) and global endpoints
+cadr api delete <NAME>  Delete a registered global endpoint
+cadr analyze [path]     Print static graph counts (functions, call edges, nodes, edges)
+cadr impact <symbol>    Print the functions impacted by changing a symbol
+cadr export             Print the whole static graph as JSON
 cadr mcp                Start the Model Context Protocol (MCP) server over stdio
 cadr trace list         List all recorded trace runs
 cadr trace summary      Display function execution metrics (count, total, self time)
@@ -135,7 +180,10 @@ cadr trace diff         Compare execution differences between two runs
 cadr trace verify       validate a run's internal stream invariants (--graph also joins against the static graph).
 cadr trace clear        Delete recorded trace runs
 cadr serve .            Start the local web graph visualizer (localhost:6433)
+cadr version            Print the version
 ```
+
+`cadr run` / `cadr rec` accept `-l <lang>` to force the language. The `--tcp[=port]` flag forces tracer transport over TCP from any command (see [Configuration](#configuration)).
 
 ---
 
@@ -144,13 +192,14 @@ cadr serve .            Start the local web graph visualizer (localhost:6433)
 cadr uses standard Vim keybindings for navigation (`j/k` up and down, `h/l` expand and collapse, `/` fuzzy search).
 
 Core controls:
-- `Tab` / `t`: Cycle right pane between **Flow** (chronological events), **Impact** (callers), and **Trace** (callees).
-- `Space`: Pause or resume real-time trace streaming.
+- `Tab` / `t`: Cycle the right pane between **Preview** (source of the selection), **Impact** (callers), and **Flow** (chronological events).
+- `Space`: In Impact, toggle callers and callees. In Flow, pause or resume real-time trace streaming.
 - `f`: Toggle Follow Live (keeps the tree focused on active functions or lets you browse freely).
 - `Enter`: Open the selected file, directory, or function directly in your `$EDITOR` at that exact line.
-- `H` / `L`: Scrub backward and forward through the execution history.
+- `H` / `L`: In Flow, step backward and forward through the execution history.
 - `c`: Collapse all folders to the root. Press again to restore previous expansion state.
 - `a`: Acknowledge file changes in the diff view.
+- `?`: Show the in-app keybinding overlay.
 
 <details>
 <summary><b>Complete Keybindings Table</b></summary>
@@ -158,17 +207,24 @@ Core controls:
 | Key | Context | Action |
 | :--- | :--- | :--- |
 | `j` / `k` | Tree / Lists | Move selection down / up |
+| `ctrl+j` / `ctrl+k` | Tree / Lists | Jump 5 items down / up |
+| `g` / `G` | Tree / Lists | Go to top (`g g`) / bottom |
 | `h` / `l` | Left Pane | Collapse folder / expand folder |
 | `i` | Global | Switch focus between Left (Structure) and Right (Inspection) panes |
-| `Enter` | Selection | Open file or function in `$EDITOR` at declaration line |
-| `Tab` / `t` | Right Pane | Cycle view: Flow -> Impact -> Trace |
-| `Space` | Global | Pause / unpause live trace stream |
+| `Enter` | Selection | Open file or function in `$EDITOR`; in Flow, open the call site at that line |
+| `Tab` / `t` | Right Pane | Cycle view: Preview -> Impact -> Flow |
+| `Space` | Impact | Toggle callers / callees |
+| `Space` | Flow | Pause / resume live trace stream |
+| `n` | After search | Jump to the next match (tree item in the left pane, flow entry in Flow) |
 | `f` | Global | Toggle auto-follow for active execution nodes |
 | `c` | Left Pane | Toggle collapse all / restore folder expansion |
-| `H` / `L` | Right Pane | Step backward / forward through execution playhead |
+| `H` / `L` | Flow | Step backward / forward through execution playhead |
 | `a` | Diffs | Acknowledge selected file diff |
 | `A` | Diffs | Acknowledge all file diffs |
 | `/` | Global | Fuzzy search symbols and files |
+| `1` / `2` | Unified Shell | Focus the structure / endpoints panel (no layout reflow) |
+| `3` | Unified Shell | Open the server logs page |
+| `?` | Global | Show / hide keybinding overlay |
 | `q` / `Ctrl+c` | Global | Exit cadr |
 
 </details>
@@ -195,6 +251,46 @@ Core controls:
 
 ---
 
+## Configuration
+
+cadr reads `.cadr/config.yaml` in the project root and falls back to `cadr.yaml`. Flat `key: value` lines, `#` comments, no nesting.
+
+```yaml
+# .cadr/config.yaml
+run_cmd:         python app.py    # default command for `cadr run` / `cadr rec`
+run_lang:        python           # default language; `cadr run -l go` wins
+protocol:        uds              # uds | tcp (tcp in Docker / remote containers)
+port:            9876             # TCP port when protocol is tcp
+socket:                           # UDS path override; empty resolves automatically
+
+flask_api_url:   http://localhost:5000
+fastapi_api_url: http://localhost:8081
+gin_api_url:     http://localhost:8080   # follows the PORT env var when unset
+node_api_url:    http://localhost:3000
+api_url:                                  # when set, overrides all four above
+api_timeout:     10s                      # also accepts 30 or 30000ms
+```
+
+| Key | Used by | Default |
+| :--- | :--- | :--- |
+| `run_cmd` | `cadr run`, `cadr rec` | none; needed when no command is passed on the CLI |
+| `run_lang` | `cadr run`, `cadr rec` | auto-detected |
+| `protocol` | tracer transport | `uds`; Windows uses `tcp` |
+| `port` / `tcp_port` | tracer transport (`tcp`) | `9876` |
+| `socket` / `uds_path` | tracer transport (`uds`) | auto-resolved |
+| `flask_api_url` / `fastapi_api_url` / `gin_api_url` / `node_api_url` | `cadr api` base URLs | `5000` / `8081` / `8080` / `3000` |
+| `api_url` | `cadr api` base URL | none; overrides all framework URLs |
+| `api_timeout` | `cadr api` requests | `10s` |
+
+Common uses:
+
+1. `run_cmd`: type `cadr run` without spelling out the full command every time. `cadr rec` uses it too.
+2. API URLs: when the framework defaults are wrong, set that framework's URL, or set `api_url` once for all of them.
+
+Environment override: `CADR_FORCE_TCP=1` forces the `tcp` transport (useful where flags cannot be passed); `CADR_TCP_PORT` sets the port.
+
+---
+
 ## cadr api (API Explorer)
 
 <p align="center">
@@ -214,9 +310,10 @@ Key features:
 - **Cross-File Path Constants:** Route paths built from imported constants (`require`/`import`, Go package constants, Python `from x import Y`, `os.getenv` defaults, template/f-strings) resolve to the real prefix; anything still unresolved becomes a `[NAME]` field you fill in once.
 - **Request Body Modes:** `b` cycles JSON → form-urlencoded → multipart file upload → raw, so upload and form endpoints work without leaving the TUI.
 - **Persistent Input Caching:** Headers, parameters, body mode, and request body payloads are saved per-endpoint in `.cadr/cache/api_cache.json`.
-- **Configurable Timeout:** `api_timeout` in `.cadr/config.yaml` (default 10s) and per-framework base URLs including `node_api_url`.
+- **Base URLs and Timeout:** Read from `.cadr/config.yaml` (falling back to `cadr.yaml`) — see [Configuration](#configuration). The gin default follows the `PORT` env var.
 - **Side-by-Side Call Graph:** Inspect the exact backend function call tree alongside the raw HTTP response.
-- **Send and Copy:** `Ctrl+s` sends the request. `y` copies the response payload to your system clipboard.
+- **Send and Copy:** `Ctrl+s` sends the request. `y` copies the response payload to your system clipboard. `Ctrl+e` opens the body field in your `$EDITOR`.
+- **Global (External) Endpoints:** Register URLs outside your project with `cadr api add <METHOD> <URL> --name <NAME>`; list with `cadr api list`, delete with `cadr api delete <NAME>`. They show up in their own section in the TUI: `[` jumps to the codebase list, `]` to the global list.
 
 For full details, see the [API Explorer Guide](docs/api-explorer.md).
 
@@ -256,7 +353,7 @@ For the full 16-tool reference and agent prompts, see the [MCP Server Guide](doc
    are not traced; no exit events/durations.
 - **Go Standalone Binaries:** `cadr run` instruments execution verbs (`go run`, `go test`). Standalone `go build` invocations are deliberately uninstrumented so production release binaries remain untouched.
 - **Error attribution:** only failures that `cadr` can see on stderr are recorded — uncaught panics/exceptions and panics recovered by `net/http`. An application that handles an error and keeps running leaves no crash record; the raw stderr tail is still kept in `.cadr/traces/runs/<id>.stderr.log`. Frames outside the project, or at module level, are not attributed to a function.
-- **Docker and Remote Containers:** When running target applications inside containers or remote environments, specify `--tcp` mode instead of Unix Domain Sockets so the tracer can route events over network interfaces.
+- **Docker and Remote Containers:** When running target applications inside containers or remote environments, run with `--tcp` (or set `protocol: tcp` in config) instead of Unix Domain Sockets so the tracer can route events over network interfaces.
 
 ---
 

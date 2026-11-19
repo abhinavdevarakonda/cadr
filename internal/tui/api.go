@@ -56,12 +56,12 @@ var (
 				Foreground(lipgloss.Color("243")).
 				Padding(0, 1)
 
-	// underlined heading style matching main TUI structure headings
-	apiHeaderStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("14")).
-			Bold(true).
-			Border(lipgloss.NormalBorder(), false, false, true, false).
-			BorderForeground(lipgloss.Color("240"))
+	// Section label above the endpoint list (local vs global). Weight only: the
+	// accent is reserved for focus and live state, and the pane's title rule
+	// already carries the colored heading.
+	apiSectionStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("252")).
+			Bold(true)
 
 	searchHighlightStyle = lipgloss.NewStyle().
 				Background(lipgloss.Color("11")).
@@ -419,9 +419,17 @@ type APIModel struct {
 	fileFieldInput textinput.Model
 	filePathInput  textinput.Model
 
-	// inShell is true when the model runs inside the unified shell, which
-	// owns the 1/2/3 screen shortcuts (the help bar only advertises them then).
-	inShell bool
+	// sectionMuted is set by the unified shell when the structure section owns
+	// the keyboard: cursors stay put, their selection styling quietens.
+	sectionMuted bool
+
+	// Injected by the shell: the outer rects of the left panel and the content
+	// panel it renders this model into. Zero when the model runs standalone and
+	// derives its own layout.
+	tileLeftW    int
+	tileLeftH    int
+	tileContentW int
+	tileContentH int
 
 	// saved request caches, refreshed after every save instead of being
 	// re-read from disk per rendered row
@@ -435,6 +443,11 @@ type APIModel struct {
 	responseBody    string
 	responseErr     string
 	responseHeaders http.Header
+
+	// projectName is the directory the explorer points at: the identity row
+	// leads with it. The shell overwrites it with the structure model's name so
+	// both sections agree.
+	projectName string
 }
 
 type responseMsg struct {
@@ -473,11 +486,6 @@ func (m *APIModel) initForm() {
 		saved, hasSaved = m.cache[endpointKey(ep.Method, ep.Path)]
 	}
 
-	halfWidth := m.width / 2
-	if halfWidth <= 0 {
-		halfWidth = 40
-	}
-
 	m.bodyKind = BodyJSON
 	if hasSaved {
 		m.bodyKind = saved.BodyKind.normalized()
@@ -514,7 +522,7 @@ func (m *APIModel) initForm() {
 	}
 
 	m.bodyInput = textarea.New()
-	m.bodyInput.SetWidth(halfWidth - 4)
+	m.bodyInput.SetWidth(m.leftInputWidth())
 	m.bodyInput.SetHeight(4)
 	if hasSaved {
 		m.bodyInput.SetValue(saved.Body)
@@ -1239,39 +1247,13 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				_ = clipboard.WriteAll(m.responseBody)
 				return m, nil
 			case "j", "down":
-				halfWidth := m.width / 2
-				rightWidth := m.width - halfWidth
-				width := rightWidth - 4
-
-				var targetHost string
-				epSelected := m.getCurrentEndpoint()
-				if epSelected.Method != "" {
-					if epSelected.Framework == "external" {
-						targetHost = epSelected.Path
-					} else {
-						targetHost = m.resolveTargetURL(epSelected)
-					}
-				} else {
-					targetHost = m.apiConfig.DefaultURL
+				// Same budget as View (apiLayout), so the scroll limit always
+				// matches the rows actually rendered.
+				_, _, contentW, contentH := m.apiLayout()
+				maxScroll := m.responseLinesCount(panelContentWidth(contentW)) - contentH
+				if maxScroll < 0 {
+					maxScroll = 0
 				}
-				title := faintStyle.Render("cadr api") + faintStyle.Render(" | ") + textStyle.Render("host: "+targetHost)
-				topBarHeight := lipgloss.Height(lipgloss.NewStyle().Width(m.width).Border(lipgloss.NormalBorder(), false, false, true, false).BorderForeground(lipgloss.Color("240")).Render(title))
-
-				helpBar := faintStyle.Render(" j/k: scroll response · h/left: back to left pane · t/tab: toggle tab · q: quit")
-				statusBarHeight := lipgloss.Height(lipgloss.NewStyle().Width(m.width).Border(lipgloss.NormalBorder(), true, false, false, false).BorderForeground(lipgloss.Color("240")).Render(helpBar))
-
-				mainHeight := m.height - topBarHeight - statusBarHeight
-				if mainHeight < 0 {
-					mainHeight = 0
-				}
-				// Mirrors the View's contentHeight: paneBox borders + pill
-				// breathing rows.
-				contentHeight := mainHeight - 4
-				if contentHeight < 0 {
-					contentHeight = 0
-				}
-
-				maxScroll := m.responseLinesCount(width) - (contentHeight - 2)
 				if m.responseScrollY < maxScroll {
 					m.responseScrollY++
 				}
@@ -1578,9 +1560,8 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		halfWidth := m.width / 2
 		if m.screen == FormScreen {
-			m.bodyInput.SetWidth(halfWidth - 4)
+			m.bodyInput.SetWidth(m.leftInputWidth())
 		}
 	}
 
@@ -1651,288 +1632,344 @@ func (m APIModel) prettifyJSON(body string) string {
 	return string(pretty)
 }
 
+// apiLayout is the single source of the explorer's tile sizes: the outer size
+// of the left panel (list or request builder) and of the content panel
+// (response / call graph), converted from border rows to interior rows here and
+// nowhere else. Both View and the response-scroll keys read it, so the rendered
+// body and the scroll limit can never drift apart.
+func (m APIModel) apiLayout() (leftW, leftH, contentW, contentH int) {
+	if m.tileLeftW > 0 && m.tileLeftH > 0 && m.tileContentW > 0 && m.tileContentH > 0 {
+		return m.tileLeftW, innerRows(m.tileLeftH), m.tileContentW, innerRows(m.tileContentH)
+	}
+	rects := workbench(m.width, m.height, false)
+	return rects.Left1.W, innerRows(rects.Left1.H), rects.Content.W, innerRows(rects.Content.H)
+}
+
+// innerRows is the number of text rows inside a panel of the given height.
+func innerRows(boxH int) int {
+	if rows := boxH - 2; rows > 0 {
+		return rows
+	}
+	return 1
+}
+
+// leftInputWidth is the terminal width for multi-line inputs in the request
+// builder: the left tile's interior, minus the two cells the form indents by.
+func (m APIModel) leftInputWidth() int {
+	leftW, _, _, _ := m.apiLayout()
+	if w := panelContentWidth(leftW) - 2; w > 8 {
+		return w
+	}
+	return 36
+}
+
 // layout rendering
 func (m APIModel) View() string {
 	if m.width == 0 || m.height == 0 {
 		return "Initializing cadr api..."
 	}
 
-	// 1. top bar (shows target host for currently selected endpoint)
-	var targetHost string
-	epSelected := m.getCurrentEndpoint()
-	if epSelected.Method != "" {
-		if epSelected.Framework == "external" {
-			targetHost = epSelected.Path
-		} else {
-			targetHost = m.resolveTargetURL(epSelected)
-		}
-	} else {
-		targetHost = m.apiConfig.DefaultURL
-	}
-	title := faintStyle.Render("cadr api") + faintStyle.Render(" | ") + textStyle.Render("host: "+targetHost)
-	topBar := lipgloss.NewStyle().
-		Width(m.width).
-		Border(lipgloss.NormalBorder(), false, false, true, false).
-		BorderForeground(lipgloss.Color("240")).
-		Render(title)
+	leftW, leftH, contentW, contentH := m.apiLayout()
+	identity := panel("cadr api", false,
+		[]string{identityLine(m.identityInfo(), panelContentWidth(leftW))}, leftW, 3)
+	left := panel(m.leftPanelTitle(), !m.focusRight,
+		strings.Split(m.leftPanelView(leftH, panelContentWidth(leftW)), "\n"), leftW, leftH+2)
+	content := panel(m.contentPanelTitle(), m.focusRight,
+		strings.Split(m.contentPanelView(contentH, panelContentWidth(contentW)), "\n"), contentW, contentH+2)
 
-	var helpBar string
+	leftCol := lipgloss.JoinVertical(lipgloss.Top, identity, left)
+	return lipgloss.JoinVertical(lipgloss.Top,
+		lipgloss.JoinHorizontal(lipgloss.Top, leftCol, content),
+		m.statusRow())
+}
+
+// statusRow is the one full-width row under the panels: the focused panel's
+// keys on the left.
+func (m APIModel) statusRow() string {
+	return statusLine(faintStyle.Render(clipHelp(m.keysLine(), m.width-2)), "", m.width)
+}
+
+// leftFocused reports whether the left tile paints its selection: it is the
+// section's focus target and the section itself is not muted by the shell.
+func (m APIModel) leftFocused() bool { return !m.focusRight && !m.sectionMuted }
+
+// rightFocused is the content tile's equivalent of leftFocused.
+func (m APIModel) rightFocused() bool { return m.focusRight && !m.sectionMuted }
+
+// leftPanelTitle is the left tile's title: the endpoint list, or the request
+// builder for the selected endpoint.
+func (m APIModel) leftPanelTitle() string {
+	if m.screen == ListScreen {
+		return "Endpoints"
+	}
+	return "Request Builder"
+}
+
+// contentPanelTitle follows the content tab and the response search.
+func (m APIModel) contentPanelTitle() string {
+	if m.rightTab == TabCallGraph && m.getCurrentEndpoint().Framework != "external" {
+		return "Call Graph"
+	}
+	if m.responseSearchActive {
+		return "Response /" + m.responseSearchVal + "_"
+	}
+	return "Response"
+}
+
+// leftPanelView renders the left tile's body into height rows of width cells.
+func (m APIModel) leftPanelView(height, width int) string {
+	if m.screen == ListScreen {
+		return m.leftListView(height, width)
+	}
+	return m.leftFormView(height, width)
+}
+
+// contentPanelView renders the content tile's body into height rows of width
+// cells.
+func (m APIModel) contentPanelView(height, width int) string {
+	if m.rightTab == TabCallGraph && m.getCurrentEndpoint().Framework != "external" {
+		return m.rightCallGraphView(height, width)
+	}
+	return m.rightResponseView(height, width)
+}
+
+// identityInfo is the endpoints section's identity row: the project name, the
+// route count and the resolved target URL (which clips first). Standalone
+// `cadr api` owns no trace listener, so there is no live signal.
+func (m APIModel) identityInfo() identityInfo {
+	info := identityInfo{Name: m.projectName, Extra: m.apiConfig.DefaultURL}
+	if n := m.endpointCount(); n > 0 {
+		info.Counts = fmt.Sprintf("%d ep", n)
+	}
+	if ep := m.getCurrentEndpoint(); ep.Method != "" || ep.Path != "" {
+		if ep.Framework == "external" {
+			info.Extra = ep.Path
+		} else if target := m.resolveTargetURL(ep); target != "" {
+			info.Extra = target
+		}
+	}
+	return info
+}
+
+// endpointCount is the total number of routes across both sections.
+func (m APIModel) endpointCount() int {
+	return len(m.endpoints) + len(m.externalEndpoints)
+}
+
+// keysLine lists the keys that act on the focused panel. The unified shell
+// appends the digit segments; standalone `cadr api` has no other panels.
+func (m APIModel) keysLine() string {
+	var help string
 	if m.focusRight {
 		if m.rightTab == TabResponse {
 			if m.responseSearchActive {
-				helpBar = faintStyle.Render(" esc/enter: exit search · type to search/filter in response")
+				help = "esc/enter: exit search | type to search/filter in response"
 			} else {
-				helpBar = faintStyle.Render(" j/k: scroll response · enter: open in editor · /: search · y: copy body · h/left: back to left pane · t/tab: toggle tab · q: quit")
+				help = "j/k: scroll response | enter: open in editor | /: search | y: copy body | h/left: back to left pane | t/tab: toggle tab | q: quit"
 			}
 		} else {
-			helpBar = faintStyle.Render(" j/k: scroll graph · enter: open file in Neovim · h/left: back to left pane · t/tab: toggle tab · q: quit")
+			help = "j/k: scroll graph | enter: open file in Neovim | h/left: back to left pane | t/tab: toggle tab | q: quit"
 		}
 	} else if m.screen == ListScreen {
-		helpBar = faintStyle.Render(" j/k: navigate · enter: request builder · ctrl+s: execute · t/tab: toggle tab · q: quit")
-		if m.inShell {
-			helpBar += faintStyle.Render(" · 1 main · 2 api · 3 logs")
-		}
+		help = "j/k: navigate | enter: request builder | ctrl+s: execute | t/tab: toggle tab | q: quit"
 	} else {
 		if m.formEditing {
 			if m.focusIdx == m.bodyFieldIdx() {
-				helpBar = faintStyle.Render(" esc: stop editing · tab: indent · ctrl+e: open in editor · ctrl+s: execute request")
+				help = "esc: stop editing | tab: indent | ctrl+e: open in editor | ctrl+s: execute request"
 			} else {
-				helpBar = faintStyle.Render(" esc: stop editing · ctrl+s: execute request")
+				help = "esc: stop editing | ctrl+s: execute request"
 			}
 		} else {
 			if m.focusIdx == m.bodyFieldIdx() {
-				helpBar = faintStyle.Render(" q/H: back to list · b: cycle body mode · j/k: navigate fields · enter: edit · ctrl+e: open in editor · ctrl+s: execute request")
+				help = "q/H: back to list | b: cycle body mode | j/k: navigate fields | enter: edit | ctrl+e: open in editor | ctrl+s: execute request"
 			} else {
-				helpBar = faintStyle.Render(" q/H: back to list · j/k: navigate fields · enter: edit field · t/tab: toggle tab · ctrl+s: execute request")
+				help = "q/H: back to list | j/k: navigate fields | enter: edit field | t/tab: toggle tab | ctrl+s: execute request"
 			}
 		}
 	}
-	statusBar := paneBox("", false, []string{helpBar}, m.width, 3)
-
-	mainHeight := m.height - lipgloss.Height(topBar) - lipgloss.Height(statusBar)
-	if mainHeight < 0 {
-		mainHeight = 0
-	}
-	contentHeight := mainHeight - 4 // box borders + pill breathing rows
-	if contentHeight < 0 {
-		contentHeight = 0
-	}
-
-	halfWidth := m.width / 2
-	leftWidth := halfWidth
-	rightWidth := m.width - halfWidth
-
-	var leftView string
-	if m.screen == ListScreen {
-		leftView = m.leftListView(contentHeight, leftWidth-4)
-	} else {
-		leftView = m.leftFormView(contentHeight, leftWidth-4)
-	}
-
-	rightTitle := "Response"
-	var rightView string
-	if epSelected.Framework != "external" && m.rightTab == TabCallGraph {
-		rightTitle = "Call Graph"
-		rightView = m.rightCallGraphView(contentHeight, rightWidth-4)
-	} else {
-		rightView = m.rightResponseView(contentHeight, rightWidth-4)
-	}
-
-	leftPane := paneBox("Endpoints", !m.focusRight, strings.Split(leftView, "\n"), leftWidth, contentHeight+4)
-	rightPane := paneBox(rightTitle, m.focusRight, strings.Split(rightView, "\n"), rightWidth, contentHeight+4)
-
-	mainView := lipgloss.JoinHorizontal(lipgloss.Top, leftPane, rightPane)
-
-	return lipgloss.JoinVertical(lipgloss.Left, topBar, mainView, statusBar)
+	return help
 }
 
+// endpointEntry is one route in the list plus its saved hit stats. stats is
+// empty until the endpoint has been called, which is what makes the entry cost
+// one row instead of two.
+type endpointEntry struct {
+	ep    frameworks.Endpoint
+	stats string
+}
+
+// endpointStats describes a saved request's hits: "• 3 hits · 5m ago", or "" when
+// the endpoint was never called.
+func endpointStats(cache APICache, ep frameworks.Endpoint) string {
+	saved, ok := cache[endpointKey(ep.Method, ep.Path)]
+	if !ok || saved.HitCount <= 0 {
+		return ""
+	}
+	when := "-"
+	if saved.LastCalled != "" {
+		if t, err := time.Parse(time.RFC3339, saved.LastCalled); err == nil {
+			when = formatRelativeTime(t)
+		}
+	}
+	return fmt.Sprintf("• %d hits · %s", saved.HitCount, when)
+}
+
+// endpointEntries returns the routes of the focused section, each with its hit
+// stats. Local and global lists render through the same row shape.
+func (m APIModel) endpointEntries() []endpointEntry {
+	if m.activeSection == 1 {
+		entries := make([]endpointEntry, 0, len(m.filteredExternal))
+		for _, ep := range m.filteredExternal {
+			entries = append(entries, endpointEntry{ep: ep, stats: endpointStats(m.externalCache, ep)})
+		}
+		return entries
+	}
+	entries := make([]endpointEntry, 0, len(m.filtered))
+	for _, ep := range m.filtered {
+		entries = append(entries, endpointEntry{ep: ep, stats: endpointStats(m.cache, ep)})
+	}
+	return entries
+}
+
+// endpointRowCost is the number of rows one entry draws: its line, plus a faint
+// stats line only when the endpoint has been called.
+func endpointRowCost(e endpointEntry) int {
+	if e.stats != "" {
+		return 2
+	}
+	return 1
+}
+
+// Endpoint row geometry: a two-cell cursor marker and a fixed method column so
+// the paths line up no matter which verbs are on screen. Longer verbs push the
+// path right instead of wrapping.
+const (
+	endpointMarkerCol = 2
+	endpointMethodCol = 7 // widest verb (OPTIONS) plus one cell of gap
+)
+
+// visibleEndpoints returns the [start, end) window of entries that fits `rows`
+// rows with the selected entry fully visible. The window grows upward first
+// (earlier entries are the context for the one you are walking into), then
+// downward with whatever budget is left.
+func visibleEndpoints(costs []int, selected, rows int) (int, int) {
+	if len(costs) == 0 || rows <= 0 {
+		return 0, 0
+	}
+	if selected < 0 {
+		selected = 0
+	}
+	if selected >= len(costs) {
+		selected = len(costs) - 1
+	}
+	total := costs[selected]
+	start, end := selected, selected+1
+	for start > 0 && total+costs[start-1] <= rows {
+		start--
+		total += costs[start]
+	}
+	for end < len(costs) && total+costs[end] <= rows {
+		total += costs[end]
+		end++
+	}
+	return start, end
+}
+
+// endpointListRows renders a windowed slice of entries into at most height rows
+// of width cells. selected is relative to the slice. The selected row is a
+// full-width bar (the same cue as the tree) when the panel owns the keyboard.
+func (m APIModel) endpointListRows(entries []endpointEntry, selected, height, width int) []string {
+	rows := make([]string, 0, height)
+	focused := m.leftFocused()
+	avail := width - endpointMarkerCol - endpointMethodCol
+	for i, e := range entries {
+		if len(rows) >= height {
+			break
+		}
+		method := strings.ToUpper(e.ep.Method)
+		if lipgloss.Width(method) > endpointMethodCol-1 {
+			method = clipRunes(method, endpointMethodCol-1)
+		}
+		method += strings.Repeat(" ", endpointMethodCol-lipgloss.Width(method))
+
+		label := e.ep.Path
+		if label == "" {
+			label = e.ep.HandlerFunc
+		}
+		label = cleanPathParams(label)
+		if avail <= 0 {
+			label = ""
+		} else if lipgloss.Width(label) > avail {
+			label = clipRunes(label, avail)
+		}
+
+		marker := "  "
+		if focused && i == selected {
+			marker = "> "
+			// Full-width bar: unstyled text so the background is never cut
+			// mid-row by a nested style's reset.
+			row := marker + method + label
+			if pad := width - lipgloss.Width(row); pad > 0 {
+				row += strings.Repeat(" ", pad)
+			}
+			rows = append(rows, selectedStyle.Render(row))
+		} else {
+			rows = append(rows, marker+methodStyle(e.ep.Method).Render(method)+label)
+		}
+		if e.stats != "" && len(rows) < height {
+			rows = append(rows, faintStyle.Render(clipRunes("  "+e.stats, width)))
+		}
+	}
+	return rows
+}
+
+// leftListHeader is the list's first row: which section is shown, plus the live
+// search query while `/` owns the keyboard.
+func (m APIModel) leftListHeader(width int) string {
+	name := "Local Endpoints"
+	if m.activeSection == 1 {
+		name = "Global Endpoints"
+	}
+	if m.searchActive {
+		name = fmt.Sprintf("%s (Search: %s_)", name, m.searchVal)
+	}
+	return apiSectionStyle.Width(width).Render(name)
+}
+
+// leftListView renders the endpoint list: one header row, then one line per
+// route (plus a stats line for called routes), with no separators between them.
 func (m APIModel) leftListView(height int, width int) string {
-	var lines []string
-
-	itemsPerPage := (height - 2) / 4
-	if itemsPerPage <= 0 {
-		itemsPerPage = 1
+	if height < 1 {
+		return ""
 	}
-
-	if m.activeSection == 0 {
-		localHeader := "Local Endpoints"
-		if m.searchActive {
-			localHeader = fmt.Sprintf("Local Endpoints (Search: %s_)", m.searchVal)
+	rows := []string{m.leftListHeader(width)}
+	entries := m.endpointEntries()
+	if len(entries) == 0 {
+		empty := "  No local endpoints found."
+		if m.activeSection == 1 {
+			empty = "  No global endpoints found."
 		}
-		lines = append(lines, apiHeaderStyle.Width(width).Render(localHeader))
-		lines = append(lines, "")
-
-		if len(m.filtered) == 0 {
-			lines = append(lines, faintStyle.Render("  No local endpoints found."))
-		} else {
-			start := 0
-			if len(m.filtered) > itemsPerPage {
-				if m.selectedIdx >= itemsPerPage/2 {
-					start = m.selectedIdx - itemsPerPage/2
-				}
-				if start+itemsPerPage > len(m.filtered) {
-					start = len(m.filtered) - itemsPerPage
-				}
-				if start < 0 {
-					start = 0
-				}
-			}
-
-			for i := start; i < len(m.filtered) && i < start+itemsPerPage; i++ {
-				ep := m.filtered[i]
-				methodPrefix := "  "
-				if !m.focusRight && i == m.selectedIdx {
-					methodPrefix = "> "
-				}
-
-				method := methodStyle(ep.Method).Render(ep.Method)
-				path := cleanPathParams(ep.Path)
-
-				pathStr := path
-				if len(pathStr) > width-2 {
-					pathStr = pathStr[:width-5] + "…"
-				}
-				if !m.focusRight && i == m.selectedIdx {
-					pathStr = selectedStyle.Render(pathStr)
-				}
-
-				saved, hasSaved := m.cache[endpointKey(ep.Method, ep.Path)]
-				stats := ""
-				if hasSaved && saved.HitCount > 0 {
-					timeStr := "-"
-					if saved.LastCalled != "" {
-						t, err := time.Parse(time.RFC3339, saved.LastCalled)
-						if err == nil {
-							timeStr = formatRelativeTime(t)
-						}
-					}
-					stats = fmt.Sprintf("  • %d hits • %s", saved.HitCount, timeStr)
-				}
-
-				lines = append(lines, fmt.Sprintf("%s%s", methodPrefix, method))
-				lines = append(lines, fmt.Sprintf("  %s", pathStr))
-				if stats != "" {
-					if len(stats) > width-2 {
-						stats = stats[:width-5] + "…"
-					}
-					lines = append(lines, faintStyle.Render("  "+stats))
-				} else {
-					lines = append(lines, "")
-				}
-				// Clear block separation between endpoints: a faint rule
-				// between entries (none after the last one on screen).
-				if i < start+itemsPerPage-1 && i < len(m.filtered)-1 {
-					lines = append(lines, sepLine(width))
-				} else {
-					lines = append(lines, "")
-				}
-			}
-		}
+		rows = append(rows, faintStyle.Render(clipRunes(empty, width)))
 	} else {
-		globalHeader := "Global Endpoints"
-		if m.searchActive {
-			globalHeader = fmt.Sprintf("Global Endpoints (Search: %s_)", m.searchVal)
+		costs := make([]int, len(entries))
+		for i, e := range entries {
+			costs[i] = endpointRowCost(e)
 		}
-		lines = append(lines, apiHeaderStyle.Width(width).Render(globalHeader))
-		lines = append(lines, "")
-
-		if len(m.filteredExternal) == 0 {
-			lines = append(lines, faintStyle.Render("  No global endpoints found."))
-		} else {
-			start := 0
-			if len(m.filteredExternal) > itemsPerPage {
-				if m.selectedExternalIdx >= itemsPerPage/2 {
-					start = m.selectedExternalIdx - itemsPerPage/2
-				}
-				if start+itemsPerPage > len(m.filteredExternal) {
-					start = len(m.filteredExternal) - itemsPerPage
-				}
-				if start < 0 {
-					start = 0
-				}
-			}
-
-			for i := start; i < len(m.filteredExternal) && i < start+itemsPerPage; i++ {
-				ep := m.filteredExternal[i]
-				methodPrefix := "  "
-				if !m.focusRight && i == m.selectedExternalIdx {
-					methodPrefix = "> "
-				}
-
-				method := methodStyle(ep.Method).Render(ep.Method)
-				var line2, line3 string
-				saved, hasSaved := m.externalCache[endpointKey(ep.Method, ep.Path)]
-
-				if ep.HandlerFunc != "" {
-					line2 = ep.HandlerFunc
-					line3 = ep.Path
-				} else {
-					line2 = ep.Path
-					if hasSaved && saved.HitCount > 0 {
-						timeStr := "-"
-						if saved.LastCalled != "" {
-							t, err := time.Parse(time.RFC3339, saved.LastCalled)
-							if err == nil {
-								timeStr = formatRelativeTime(t)
-							}
-						}
-						line3 = fmt.Sprintf("  • %d hits • %s", saved.HitCount, timeStr)
-					} else {
-						line3 = ""
-					}
-				}
-
-				if len(line2) > width-2 {
-					line2 = line2[:width-5] + "…"
-				}
-				if !m.focusRight && i == m.selectedExternalIdx {
-					line2 = selectedStyle.Render(line2)
-				}
-
-				if line3 != "" && !strings.HasPrefix(line3, "  •") {
-					if len(line3) > width-2 {
-						line3 = line3[:width-5] + "…"
-					}
-					line3 = faintStyle.Render("  " + line3)
-				} else if line3 != "" {
-					if len(line3) > width-2 {
-						line3 = line3[:width-5] + "…"
-					}
-					line3 = faintStyle.Render(line3)
-				}
-
-				lines = append(lines, fmt.Sprintf("%s%s", methodPrefix, method))
-				lines = append(lines, fmt.Sprintf("  %s", line2))
-				if line3 != "" {
-					lines = append(lines, line3)
-				} else {
-					lines = append(lines, "")
-				}
-				if i < start+itemsPerPage-1 && i < len(m.filteredExternal)-1 {
-					lines = append(lines, sepLine(width))
-				} else {
-					lines = append(lines, "")
-				}
-			}
+		selected := m.selectedIdx
+		if m.activeSection == 1 {
+			selected = m.selectedExternalIdx
 		}
+		start, end := visibleEndpoints(costs, selected, height-1)
+		rows = append(rows, m.endpointListRows(entries[start:end], selected-start, height-1, width)...)
 	}
-
-	var flatLines []string
-	for _, l := range lines {
-		flatLines = append(flatLines, strings.Split(l, "\n")...)
+	for len(rows) < height {
+		rows = append(rows, "")
 	}
-
-	for len(flatLines) < height {
-		flatLines = append(flatLines, "")
-	}
-	return lipgloss.JoinVertical(lipgloss.Left, flatLines[:height]...)
+	return lipgloss.JoinVertical(lipgloss.Left, rows[:height]...)
 }
 
 func (m APIModel) leftFormView(height int, width int) string {
 	var reqLines []string
-
-	reqTitle := apiHeaderStyle.Width(width).Render("Request Builder")
-	reqLines = append(reqLines, reqTitle, "")
 
 	ep := m.getCurrentEndpoint()
 
@@ -1941,7 +1978,7 @@ func (m APIModel) leftFormView(height int, width int) string {
 			p := ep.PathParams[i]
 			prefix := "  "
 			headerStyle := headingStyle
-			if !m.focusRight && i == m.focusIdx {
+			if m.leftFocused() && i == m.focusIdx {
 				prefix = "> "
 				headerStyle = selectedStyle
 			}
@@ -1954,7 +1991,7 @@ func (m APIModel) leftFormView(height int, width int) string {
 
 	queryPrefix := "  "
 	queryHeaderStyle := headingStyle
-	if !m.focusRight && m.focusIdx == m.queryIdx() {
+	if m.leftFocused() && m.focusIdx == m.queryIdx() {
 		queryPrefix = "> "
 		queryHeaderStyle = selectedStyle
 	}
@@ -1965,7 +2002,7 @@ func (m APIModel) leftFormView(height int, width int) string {
 
 	headerPrefix := "  "
 	headerHeaderStyle := headingStyle
-	if !m.focusRight && m.focusIdx == m.headerIdx() {
+	if m.leftFocused() && m.focusIdx == m.headerIdx() {
 		headerPrefix = "> "
 		headerHeaderStyle = selectedStyle
 	}
@@ -1978,7 +2015,7 @@ func (m APIModel) leftFormView(height int, width int) string {
 		bodyPrefix := "  "
 		bodyHeaderStyle := headingStyle
 		bodyText := fmt.Sprintf("Body (%s)  [b: cycle]", bodyKindLabel(m.bodyKind))
-		if !m.focusRight && m.focusIdx == m.bodyFieldIdx() {
+		if m.leftFocused() && m.focusIdx == m.bodyFieldIdx() {
 			bodyPrefix = "> "
 			bodyHeaderStyle = selectedStyle
 			if m.formEditing {
@@ -1994,7 +2031,7 @@ func (m APIModel) leftFormView(height int, width int) string {
 			m.fileFieldInput.Prompt = "  "
 			fileFieldPrefix := "  "
 			fileFieldStyle := headingStyle
-			if !m.focusRight && m.focusIdx == m.fileFieldIdx() {
+			if m.leftFocused() && m.focusIdx == m.fileFieldIdx() {
 				fileFieldPrefix = "> "
 				fileFieldStyle = selectedStyle
 			}
@@ -2004,7 +2041,7 @@ func (m APIModel) leftFormView(height int, width int) string {
 			m.filePathInput.Prompt = "  "
 			filePathPrefix := "  "
 			filePathStyle := headingStyle
-			if !m.focusRight && m.focusIdx == m.filePathIdx() {
+			if m.leftFocused() && m.focusIdx == m.filePathIdx() {
 				filePathPrefix = "> "
 				filePathStyle = selectedStyle
 			}
@@ -2077,24 +2114,6 @@ func (m APIModel) responseLinesCount(width int) int {
 
 func (m APIModel) rightResponseView(height int, width int) string {
 	var respLines []string
-
-	var currentHeaderStyle lipgloss.Style
-	if m.focusRight && m.rightTab == TabResponse {
-		currentHeaderStyle = apiHeaderStyle.Copy().
-			Foreground(lipgloss.Color("0")).
-			Background(lipgloss.Color("15")).
-			Bold(true)
-	} else {
-		currentHeaderStyle = apiHeaderStyle
-	}
-
-	var respTitle string
-	if m.responseSearchActive {
-		respTitle = currentHeaderStyle.Width(width).Render(fmt.Sprintf("Response (Search: %s_)", m.responseSearchVal))
-	} else {
-		respTitle = currentHeaderStyle.Width(width).Render("Response")
-	}
-	respLines = append(respLines, respTitle, "")
 
 	if m.loading {
 		respLines = append(respLines, faintStyle.Render("  Sending request..."))
@@ -2172,10 +2191,9 @@ func (m APIModel) rightResponseView(height int, width int) string {
 		flatRespLines = append(flatRespLines, strings.Split(l, "\n")...)
 	}
 
-	titleCount := 3
-	contentLines := flatRespLines[titleCount:]
-
-	contentHeight := height - titleCount
+	// The pane title lives in the title rule, so every response line is
+	// scrollable content.
+	contentHeight := height
 	if contentHeight < 0 {
 		contentHeight = 0
 	}
@@ -2184,21 +2202,19 @@ func (m APIModel) rightResponseView(height int, width int) string {
 	if scrollY < 0 {
 		scrollY = 0
 	}
-	if scrollY > len(contentLines)-contentHeight {
-		scrollY = len(contentLines) - contentHeight
+	if scrollY > len(flatRespLines)-contentHeight {
+		scrollY = len(flatRespLines) - contentHeight
 	}
 	if scrollY < 0 {
 		scrollY = 0
 	}
 
 	var visibleLines []string
-	visibleLines = append(visibleLines, flatRespLines[:titleCount]...)
-
 	endIdx := scrollY + contentHeight
-	if endIdx > len(contentLines) {
-		endIdx = len(contentLines)
+	if endIdx > len(flatRespLines) {
+		endIdx = len(flatRespLines)
 	}
-	visibleLines = append(visibleLines, contentLines[scrollY:endIdx]...)
+	visibleLines = append(visibleLines, flatRespLines[scrollY:endIdx]...)
 
 	for len(visibleLines) < height {
 		visibleLines = append(visibleLines, "")
@@ -2233,9 +2249,6 @@ func highlightMatches(text string, query string) string {
 func (m APIModel) rightCallGraphView(height int, width int) string {
 	var renderLines []string
 
-	title := apiHeaderStyle.Width(width).Render("Static Call Graph")
-	renderLines = append(renderLines, title, "")
-
 	lines, nodes := m.getCurrentCallTree()
 	if len(nodes) == 0 {
 		for _, l := range lines {
@@ -2254,9 +2267,8 @@ func (m APIModel) rightCallGraphView(height int, width int) string {
 			selIdx = len(nodes) - 1
 		}
 
-		// calculate nodes to fit in the screen viewport
 		// each node takes exactly 2 lines (line 1: function name, line 2: file and line)
-		nodesPerPage := (height - 2) / 2
+		nodesPerPage := height / 2
 		if nodesPerPage <= 0 {
 			nodesPerPage = 1
 		}
@@ -2277,7 +2289,7 @@ func (m APIModel) rightCallGraphView(height int, width int) string {
 		for i := start; i < len(nodes) && i < start+nodesPerPage; i++ {
 			node := nodes[i]
 			selPrefix := "  "
-			if m.focusRight && i == selIdx {
+			if m.rightFocused() && i == selIdx {
 				selPrefix = "> "
 			}
 
@@ -2292,7 +2304,7 @@ func (m APIModel) rightCallGraphView(height int, width int) string {
 				nameStr = nameStr[:width-7-node.Depth*2] + "…"
 			}
 			var nameRendered string
-			if m.focusRight && i == selIdx {
+			if m.rightFocused() && i == selIdx {
 				nameRendered = selectedStyle.Render(nameStr)
 			} else {
 				nameRendered = funcStyle.Render(nameStr)
@@ -2611,6 +2623,7 @@ func newAPIModel(endpoints []frameworks.Endpoint, config APIConfig, g *graph.Gra
 		filteredExternal:  extEndpoints,
 		activeSection:     activeSec,
 		apiConfig:         config,
+		projectName:       projectDirName(),
 		screen:            ListScreen,
 		graph:             g,
 		rightTab:          rTab,
@@ -2621,6 +2634,17 @@ func newAPIModel(endpoints []frameworks.Endpoint, config APIConfig, g *graph.Gra
 	model.bodyKind = BodyJSON
 	model.refreshCaches()
 	return model
+}
+
+// projectDirName is the directory name the endpoint explorer shows in its
+// identity row. The unified shell overwrites it with the structure model's
+// name so both sections agree.
+func projectDirName() string {
+	wd, err := os.Getwd()
+	if err != nil || wd == "" {
+		return "."
+	}
+	return filepath.Base(wd)
 }
 
 func StartAPI(endpoints []frameworks.Endpoint, config APIConfig, g *graph.Graph, startGlobal bool) error {

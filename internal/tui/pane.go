@@ -6,135 +6,361 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// pane drawing shared by every screen of the unified TUI. Panes are rigid
-// rounded boxes with the section title as a pill on the top border, so each
-// block reads as a tile:
+// Workbench chrome shared by every screen: each region is a sharp-cornered
+// panel and the panel's number sits in the top border, which is also the key
+// that focuses it (lazygit's [n]-Name grammar):
 //
-//	╭── ● Structure ─────────────╮
-//	│                            │
-//	│  content                   │
-//	│                            │
-//	╰────────────────────────────╯
+//	┌[1]-Structure──────────┐
+//
+// The focused panel is bold + accent; every other panel is regular faint, so
+// focus is always two cues (weight and colour), never colour alone. Corners are
+// square — rounded borders and pill chips are not part of the system.
 
 var (
-	// Focused panes wear the theme's highlight color (brightYellow, the same
-	// accent used for the active-function marker and glow) across their whole
-	// border and title pill; unfocused ones stay grey. A border is never
-	// mixed: it is entirely the active color or entirely grey.
-	boxBorderFocused = lipgloss.NewStyle().Foreground(brightYellow)
-	boxBorderFaint   = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
-	boxPillFocused   = lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("235")).Foreground(brightYellow)
-	boxPillFaint     = lipgloss.NewStyle().Background(lipgloss.Color("235")).Foreground(lipgloss.Color("245"))
+	panelBorderFocus = lipgloss.NewStyle().Foreground(brightYellow)
+	panelBorderFaint = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
+	panelTitleFocus  = lipgloss.NewStyle().Bold(true).Foreground(brightYellow)
+	panelTitleFaint  = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 )
 
-// boxChip renders the `> Title` pill embedded in a pane's top border. The pill
-// has a subtle background fill and cushion on both sides (not cramped against
-// the border corners). Focused panes get the active-color glyph + bold title.
-func boxChip(title string, focused bool) string {
-	if focused {
-		return boxPillFocused.Render(" > ") + boxPillFocused.Render(title) + boxPillFocused.Render(" ")
+// panelTitle renders one top border row: `┌title─────┐`. A title that does not
+// fit (or an empty title) degrades to a plain border, so a long title can never
+// wrap or push the corner off the row.
+func panelTitle(title string, focused bool, width int) string {
+	if width <= 0 {
+		return ""
 	}
-	return boxPillFaint.Render(" > ") + boxPillFaint.Render(title) + boxPillFaint.Render(" ")
+	border, label := panelBorderFaint, panelTitleFaint
+	if focused {
+		border, label = panelBorderFocus, panelTitleFocus
+	}
+	if width < 4 || title == "" || lipgloss.Width(title) > width-2 {
+		pad := width - 2
+		if pad < 0 {
+			pad = 0
+		}
+		return border.Render("┌" + strings.Repeat("─", pad) + "┐")
+	}
+	fill := strings.Repeat("─", width-2-lipgloss.Width(title))
+	return border.Render("┌") + label.Render(title) + border.Render(fill+"┐")
 }
 
-// boxTop draws the top border row with the chip: total width is outer, so
-// corners and the chip together consume exactly `width` cells. An empty title
-// draws a plain border.
-func boxTop(title string, focused bool, width int) string {
-	border := boxBorderFaint
+// panel renders a sharp box of exactly width×height cells. Content lines are
+// clipped (never wrapped) to the interior and padded to fill it; one leading
+// space of padding keeps text off the border, like lazygit.
+func panel(title string, focused bool, lines []string, width, height int) string {
+	if width <= 0 || height <= 0 {
+		return ""
+	}
+	if height < 3 || width < 4 {
+		// Too small for an interior: keep the two border rows rather than a
+		// box with nothing inside it.
+		border := panelBorderFaint
+		if focused {
+			border = panelBorderFocus
+		}
+		if height == 1 {
+			return panelTitle(title, focused, width)
+		}
+		pad := width - 2
+		if pad < 0 {
+			pad = 0
+		}
+		return panelTitle(title, focused, width) + "\n" + border.Render("└"+strings.Repeat("─", pad)+"┘")
+	}
+	border := panelBorderFaint
 	if focused {
-		border = boxBorderFocused
+		border = panelBorderFocus
 	}
-	if title == "" {
-		return border.Render("╭" + strings.Repeat("─", width-2) + "╮")
+	contentW := panelContentWidth(width)
+	clip := lipgloss.NewStyle().MaxWidth(contentW)
+
+	rows := make([]string, 0, height)
+	rows = append(rows, panelTitle(title, focused, width))
+	for i := 0; i < height-2; i++ {
+		line := ""
+		if i < len(lines) {
+			line = clip.Render(lines[i])
+		}
+		rows = append(rows, border.Render("│")+" "+padRight(line, contentW)+border.Render("│"))
 	}
-	chip := boxChip(title, focused)
-	// "╭──" + chip + dashes + "╮" — two dashes of cushion before the pill.
-	// Each segment carries its own style: the pill's background emits an
-	// ESC[0m reset that would cancel a single outer Render and leave the rest
-	// of the top border uncoloured (white).
-	dashes := width - 4 - lipgloss.Width(chip)
-	if dashes < 0 {
-		dashes = 0
-	}
-	return border.Render("╭──") + chip + border.Render(strings.Repeat("─", dashes)+"╮")
+	rows = append(rows, border.Render("└"+strings.Repeat("─", width-2)+"┘"))
+	return strings.Join(rows, "\n")
 }
 
-// paneBox wraps content lines in a bordered tile of exactly width×height
-// cells (borders included). Titled boxes get one blank row of breathing room
-// under the top border and above the bottom border; content is clipped to the
-// inner width and padded to the inner height, so panes joined side by side
-// always stay aligned.
-func paneBox(title string, focused bool, content []string, width, height int) string {
+// tile is one panel rect. W/H are the outer box size, borders included.
+type tile struct {
+	W, H int
+}
+
+// workbenchRects is the single row/column budget for the workbench: identity
+// panel above the left column, one or two section tiles, one content tile, and
+// the status row that is the only full-width furniture.
+//
+// Total: identity(3) + left tiles + status(1) = height, and the content tile is
+// exactly as tall as the whole left column, so the two columns always butt
+// together with no filler rows.
+type workbenchRects struct {
+	Identity tile
+	Left1    tile // first section tile (structure / endpoints)
+	Left2    tile // second section tile; zero H when the left column has one tile
+	Content  tile
+}
+
+// twoTiles reports whether the left column shows both section tiles.
+func (r workbenchRects) twoTiles() bool { return r.Left2.H > 0 }
+
+const (
+	identityRows = 3
+	// minTileRows is the smallest interior that still reads as a panel.
+	minTileRows = 3
+	// degradeWidth/degradeHeight switch the left column to a single section
+	// tile, so panels never collapse to border-only slivers.
+	degradeWidth  = 56
+	degradeHeight = 14
+)
+
+// workbench computes the shared layout. twoTiles asks for both section tiles;
+// the degradation rules may still drop the second one.
+func workbench(width, height int, twoTiles bool) workbenchRects {
 	if width < 4 {
 		width = 4
 	}
-	if height < 2 {
-		height = 2
+	if height < 4 {
+		height = 4
 	}
-	innerW := width - 2 // between the side borders
-	padW := innerW - 2  // one space of padding each side
-	// MaxWidth alone truncates cleanly; Width would word-wrap a long line
-	// into embedded newlines and break the side borders.
-	clip := lipgloss.NewStyle().MaxWidth(padW)
-
-	blankRow := boxSide(focused) + strings.Repeat(" ", innerW) + boxSide(focused)
-	padded := func(line string) string {
-		line = clip.Render(line)
-		line += strings.Repeat(" ", padW-lipgloss.Width(line))
-		return boxSide(focused) + " " + line + " " + boxSide(focused)
+	bodyH := height - 1 // status row
+	if bodyH < 1 {
+		bodyH = 1
 	}
 
-	// Titled boxes breathe: a blank row under the chip and above the bottom.
-	breathes := title != ""
-	rows := height - 2
-	if breathes {
-		rows -= 2
+	leftW := width * 2 / 5
+	if leftW < 18 {
+		leftW = 18
 	}
-	if rows < 0 {
-		rows = 0
+	if maxLeft := width - 20; leftW > maxLeft {
+		leftW = maxLeft
+	}
+	if leftW < 1 {
+		leftW = 1
+	}
+	if leftW > width-1 {
+		leftW = width - 1
+	}
+	rightW := width - leftW
+	if rightW < 1 {
+		rightW = 1
 	}
 
-	body := make([]string, 0, rows+2)
-	if breathes {
-		body = append(body, blankRow)
+	// A terminal too short for an identity panel plus one panel interior
+	// collapses the identity to a border row instead of overflowing.
+	identH := identityRows
+	if bodyH-identH < minTileRows {
+		identH = 1
 	}
-	for i := 0; i < rows; i++ {
-		line := ""
-		if i < len(content) {
-			line = content[i]
+
+	rects := workbenchRects{
+		Identity: tile{W: leftW, H: identH},
+		Content:  tile{W: rightW, H: bodyH},
+	}
+
+	if twoTiles && width >= degradeWidth && height >= degradeHeight {
+		interior := bodyH - identH - 4 // two boxes cost two border rows each
+		top := interior * 6 / 10
+		if top < minTileRows {
+			top = minTileRows
 		}
-		body = append(body, padded(line))
-	}
-	if breathes {
-		body = append(body, blankRow)
+		bottom := interior - top
+		if bottom < minTileRows {
+			bottom = minTileRows
+			top = interior - bottom
+		}
+		if top < 1 {
+			top = 1
+		}
+		if bottom < 1 {
+			bottom = 1
+		}
+		rects.Left1 = tile{W: leftW, H: top + 2}
+		rects.Left2 = tile{W: leftW, H: bottom + 2}
+		return rects
 	}
 
-	border := boxBorderFaint
-	if focused {
-		border = boxBorderFocused
+	rects.Left1 = tile{W: leftW, H: bodyH - identH}
+	if rects.Left1.H < 1 {
+		rects.Left1.H = 1
 	}
-	bottom := border.Render("╰" + strings.Repeat("─", width-2) + "╯")
-
-	lines := append([]string{boxTop(title, focused, width)}, body...)
-	lines = append(lines, bottom)
-	return lipgloss.JoinVertical(lipgloss.Left, lines...)
+	return rects
 }
 
-// boxSide renders one side-border cell in the pane's border color, so the
-// whole frame is uniform: active color when focused, grey when not.
-func boxSide(focused bool) string {
-	if focused {
-		return boxBorderFocused.Render("│")
+// panelContentWidth is the cell budget for text inside a panel of the given
+// outer width: two border cells plus one leading space of padding.
+func panelContentWidth(panelW int) int {
+	if w := panelW - 3; w > 0 {
+		return w
 	}
-	return boxBorderFaint.Render("│")
+	return 1
 }
 
-// sepLine is the faint separator drawn between endpoint entries so each
-// endpoint reads as its own block.
-func sepLine(width int) string {
+// padRight pads s with spaces to exactly width cells (already-clipped input).
+func padRight(s string, width int) string {
+	if pad := width - lipgloss.Width(s); pad > 0 {
+		return s + strings.Repeat(" ", pad)
+	}
+	return s
+}
+
+// statusLine renders one padded row: left content flush left, right content
+// flush right, one cell of breathing room on each side. A single row is all
+// the bottom chrome gets.
+func statusLine(left, right string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	clip := lipgloss.NewStyle().MaxWidth(width)
+	if right == "" {
+		return clip.Render(" " + left)
+	}
+	leftW, rightW := lipgloss.Width(left), lipgloss.Width(right)
+	if leftW+rightW+3 > width {
+		// No room for both halves: keep the left (the actionable half) and clip.
+		return clip.Render(" " + left)
+	}
+	gap := width - leftW - rightW - 2
+	return " " + left + strings.Repeat(" ", gap) + right + " "
+}
+
+// Identity row. The identity panel's one content row starts with the project
+// name, then the state that matters for the focused section, then the live
+// signal. The panel title keeps the tool name (`cadr` / `cadr api`).
+var (
+	identityNameStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Bold(true)
+	identityLiveStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Bold(true)
+	identityIdleStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+)
+
+const identitySep = " · "
+
+// identityInfo is the identity panel's one content row.
+type identityInfo struct {
+	Name   string // project / directory name; clipped first when the row is tight
+	Counts string // "210 fn" / "9 ep" / "" (omitted); never clipped
+	Live   *bool  // nil = no live signal (no dot, no word)
+	Extra  string // languages ("go, js, py") or the api target URL; clips after the name
+}
+
+// identityLive is the live segment. Shape and word change with the colour, so
+// the state never reads by colour alone.
+func identityLive(live bool) string {
+	if live {
+		return identityLiveStyle.Render("● live")
+	}
+	return identityIdleStyle.Render("○ offline")
+}
+
+// liveState samples a live probe at render time: one atomic read, always fresh,
+// no extra tea messages. A nil probe means "no signal" (no dot, no word).
+func liveState(probe func() bool) *bool {
+	if probe == nil {
+		return nil
+	}
+	live := probe()
+	return &live
+}
+
+// identityLine renders the identity row: name · counts · ● live · extra, joined
+// with faint separators. Counts and the live dot are the state, so they are
+// laid out first and never clipped; the name gets what is left (ellipsis when
+// it must), and the extra segment takes the remainder, disappearing below six
+// cells.
+func identityLine(info identityInfo, width int) string {
 	if width < 1 {
-		width = 1
+		return ""
 	}
-	return faintStyle.Render(strings.Repeat("─", width))
+	name := strings.TrimSpace(info.Name)
+	counts := strings.TrimSpace(info.Counts)
+	extra := strings.TrimSpace(info.Extra)
+	live := ""
+	if info.Live != nil {
+		live = identityLive(*info.Live)
+	}
+
+	type seg struct {
+		text  string
+		style lipgloss.Style
+	}
+	segs := func(name, extra string) []seg {
+		out := make([]seg, 0, 4)
+		if name != "" {
+			out = append(out, seg{name, identityNameStyle})
+		}
+		if counts != "" {
+			out = append(out, seg{counts, textStyle})
+		}
+		if live != "" {
+			out = append(out, seg{live, lipgloss.NewStyle()})
+		}
+		if extra != "" {
+			out = append(out, seg{extra, faintStyle})
+		}
+		return out
+	}
+	rowWidth := func(list []seg) int {
+		w := 0
+		for i, s := range list {
+			if i > 0 {
+				w += lipgloss.Width(identitySep)
+			}
+			w += lipgloss.Width(s.text)
+		}
+		return w
+	}
+
+	if name != "" {
+		room := width - rowWidth(segs("", ""))
+		if len(segs("", "")) > 0 {
+			room -= lipgloss.Width(identitySep)
+		}
+		if room < 2 {
+			name = "" // the state matters more than a one-letter name
+		} else if lipgloss.Width(name) > room {
+			name = clipRunes(name, room)
+		}
+	}
+	if extra != "" {
+		base := segs(name, "")
+		room := width
+		if len(base) > 0 {
+			room -= rowWidth(base) + lipgloss.Width(identitySep)
+		}
+		if room < 6 {
+			extra = ""
+		} else if lipgloss.Width(extra) > room {
+			extra = clipRunes(extra, room)
+		}
+	}
+
+	list := segs(name, extra)
+	out := make([]string, 0, len(list))
+	for _, s := range list {
+		out = append(out, s.style.Render(s.text))
+	}
+	return strings.Join(out, faintStyle.Render(identitySep))
+}
+
+// clipHelp trims a ` | `-separated help line to the cells available, dropping
+// whole segments so it never ends mid-command or on a dangling separator.
+func clipHelp(help string, width int) string {
+	if width < 1 || lipgloss.Width(help) <= width {
+		return help
+	}
+	segs := strings.Split(help, " | ")
+	for len(segs) > 1 {
+		segs = segs[:len(segs)-1]
+		joined := strings.Join(segs, " | ")
+		if lipgloss.Width(joined) <= width {
+			return joined
+		}
+	}
+	return lipgloss.NewStyle().MaxWidth(width).Render(help)
 }

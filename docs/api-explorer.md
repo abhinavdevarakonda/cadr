@@ -109,6 +109,8 @@ Launch the API Explorer from your repository root:
 cadr api
 ```
 
+`cadr .` (the unified shell) hosts the same Explorer in the `[2]-Endpoints` panel of the workbench page — `2` focuses that panel, `1` focuses the structure panel, `3` opens the server logs. The layout never reflows when you switch panels: only the accent border moves. The standalone command above renders the same two panels with plain titles (`Endpoints` / `Response`), because there is no other panel to focus.
+
 cadr scans your project files using Tree-sitter AST queries, identifies your framework, extracts all routes, and defaults the target URL to your local dev port (`http://localhost:5000` Flask, `http://localhost:8081` FastAPI, `http://localhost:8080` Gin, `http://localhost:3000` Node/Express). Every URL is configurable — see [Configuration](#configuration).
 
 > `cadr api` also reads `.cadr/cache/endpoints.json` when a previous `cadr run`/`cadr rec` session recorded routes at runtime; that cache takes precedence over static detection.
@@ -117,10 +119,22 @@ cadr scans your project files using Tree-sitter AST queries, identifies your fra
 
 ## Layout Overview
 
-The interface is organized into a dual-pane layout:
+The interface is a paneled layout:
 
-- **Left Pane (Endpoints List):** Displays all discovered HTTP routes grouped by method and path. Selecting a route displays its parameter inputs and handler details.
-- **Right Pane (Response & Call Graph):** Toggles between the live HTTP response and the static call graph of the handler function associated with the selected route.
+- **Identity panel (`cadr api`):** the project directory name, the route count and the resolved target URL of the selected route (`myproj · 9 ep · http://localhost:8080`). The URL is the segment that clips first. Standalone `cadr api` has no trace listener, so the row carries no live dot.
+- **Endpoints panel (left):** all discovered HTTP routes grouped by method and path, one line per route:
+
+  ```text
+  > GET    /api/v1/users
+    POST   /api/v1/users
+    • 12 hits · 3m ago        # only for a route that has been called
+    DELETE /api/v1/users/:id
+  ```
+
+  The method sits in a fixed column so paths line up, and there are no separators between routes. The selected route is a full-width bar when the panel owns the keyboard. The panel title becomes `Request Builder` once a route is opened, and the form takes the panel over.
+- **Response / Call Graph panel (content):** toggles between the live HTTP response and the static call graph of the handler function associated with the selected route. `/` search puts the query in the title (`Response /foo_`).
+
+Focus is shown by the panel border: the focused panel is bold + accent, the other is regular grey. Body rows and the response scroll share one row budget (`apiLayout`), so the scroll always reaches the last line.
 
 ---
 
@@ -133,6 +147,10 @@ The interface is organized into a dual-pane layout:
 - `Enter`: Start editing the highlighted field (path parameter, query string, headers, or body).
 - `Esc`: Stop editing / go back to the endpoint list.
 - `b`: Cycle the request body mode (only on methods that accept a body).
+- `n`: Jump to the next match of the previous search query (wraps around).
+- `[` / `]`: Jump between the codebase (local) section and the global (external) section.
+- `q` / `H`: On the request form (not editing), go back to the list. On the list, `q` quits.
+- `Ctrl+e` (body field focused): Open the body in your `$EDITOR` for a long payload, then continue editing it here.
 
 ### Request Body Modes
 
@@ -164,6 +182,21 @@ The `Body` section carries a single editor whose meaning follows the selected mo
 
 ---
 
+## Global (External) Endpoints
+
+Register URLs outside the analyzed project (other services, staging URLs, health checks) and reuse them from every project.
+
+1. `cadr api add [METHOD] <URL> --name <NAME>`: register an endpoint. The method defaults to `GET` when the first argument is not an HTTP verb; existing entries for the same method + URL are updated.
+2. `cadr api list`: print codebase endpoints (current directory) plus registered global endpoints.
+3. `cadr api list --local`: codebase endpoints only.
+4. `cadr api delete <NAME>` (or `cadr api delete <METHOD> <URL>`): remove an endpoint.
+
+Entries live in `~/.cadr/external_endpoints.json` and keep the `--name` alias, cached TUI inputs (params, query, headers, body), a `hit_count`, and `last_called`.
+
+In the TUI the endpoints list is split in two sections: `[` selects the codebase section, `]` selects the global section. Global entries send to the registered URL directly — no framework URL is applied.
+
+---
+
 ## Dynamic Endpoint Caching
 
 Endpoint definitions discovered during scans are cached in `.cadr/cache/endpoints.json`. To force a full re-scan of routes (for instance, after adding new routes), delete this cache file or run `cadr api` with updated source files.
@@ -172,7 +205,7 @@ Endpoint definitions discovered during scans are cached in `.cadr/cache/endpoint
 
 ## Configuration
 
-`cadr api` reads `.cadr/config.yaml` (falling back to `cadr.yaml`) with a flat `key: value` parser:
+`cadr api` reads `.cadr/config.yaml` (falling back to `cadr.yaml`) with a flat `key: value` parser. The same file carries the tracer transport keys (`protocol`, `port`, `socket`) and the `run_cmd` / `run_lang` defaults for `cadr run` / `cadr rec` — see the Configuration section of the README.
 
 ```yaml
 # .cadr/config.yaml

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/abhinavdevarakonda/cadr/internal/agents"
 )
@@ -402,7 +403,14 @@ type Listener struct {
 	net.Listener
 	socketPath string
 	closeOnce  sync.Once
+	// active is the number of traced processes currently connected: a traced
+	// app dials the listener once and keeps the connection for its lifetime,
+	// so this doubles as the "a run is live" signal for the TUI.
+	active atomic.Int64
 }
+
+// Active reports how many traced processes are connected right now.
+func (l *Listener) Active() int { return int(l.active.Load()) }
 
 func (l *Listener) Close() error {
 	var err error
@@ -463,6 +471,8 @@ func StartListenerWithDiag(cfg Config, onEvent func(Event), onDiag func([]TraceE
 			}
 
 			go func(c net.Conn) {
+				l.active.Add(1)
+				defer l.active.Add(-1)
 				defer c.Close()
 				scanner := bufio.NewScanner(c)
 				for scanner.Scan() {

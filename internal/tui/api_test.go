@@ -1,12 +1,14 @@
 package tui
 
 import (
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -713,5 +715,279 @@ func TestInitFormMarksUnresolvedParams(t *testing.T) {
 	}
 	if got := model.pathInputs[1].Placeholder; got != "type: string" {
 		t.Errorf("unexpected resolved placeholder %q", got)
+	}
+}
+
+// The split chrome spends five rows on furniture and the two columns plus the
+// divider fill the terminal exactly — nothing may overflow either way.
+func TestAPIViewFitsTerminal(t *testing.T) {
+	for _, size := range [][2]int{{40, 12}, {80, 24}, {120, 40}, {160, 30}} {
+		model := APIModel{
+			endpoints: []frameworks.Endpoint{{Method: "GET", Path: "/api/v1/books", Framework: "gin"}},
+			filtered:  []frameworks.Endpoint{{Method: "GET", Path: "/api/v1/books", Framework: "gin"}},
+			apiConfig: APIConfig{GinURL: "http://localhost:8080"},
+			width:     size[0],
+			height:    size[1],
+		}
+		rows := strings.Split(model.View(), "\n")
+		if len(rows) != size[1] {
+			t.Fatalf("%dx%d: view has %d rows", size[0], size[1], len(rows))
+		}
+		for i, row := range rows {
+			if w := lipglossWidth(row); w > size[0] {
+				t.Fatalf("%dx%d: row %d is %d cells: %q", size[0], size[1], i, w, row)
+			}
+		}
+	}
+}
+
+// Each tile announces itself once, in its border, and nowhere in the body.
+func TestAPIViewPanelTitles(t *testing.T) {
+	model := APIModel{
+		endpoints: []frameworks.Endpoint{{Method: "GET", Path: "/x", Framework: "gin"}},
+		filtered:  []frameworks.Endpoint{{Method: "GET", Path: "/x", Framework: "gin"}},
+		apiConfig: APIConfig{GinURL: "http://localhost:8080"},
+		width:     120,
+		height:    30,
+	}
+	view := model.View()
+	for _, glyph := range []string{"╭", "╮", "╰", "╯"} {
+		if strings.Contains(view, glyph) {
+			t.Fatalf("panel corners must be square, found %q", glyph)
+		}
+	}
+	rows := strings.Split(view, "\n")
+	// The content tile spans the full height, so its border shares row 0 with
+	// the identity panel; the left tile starts under the identity panel.
+	if !strings.Contains(rows[0], "Response") {
+		t.Fatalf("content tile title missing from row 0: %q", rows[0])
+	}
+	titles := rows[3]
+	if !strings.Contains(titles, "Endpoints") {
+		t.Fatalf("left tile title missing from its border row: %q", titles)
+	}
+	if !strings.Contains(titles, "┌") || !strings.Contains(titles, "┐") {
+		t.Fatalf("title row is not a border: %q", titles)
+	}
+	if strings.Count(view, "\nResponse\n") > 0 {
+		t.Fatal("the response title must live in the border, not in the pane body")
+	}
+}
+
+// Standalone `cadr api` speaks the panel grammar but carries no panel numbers:
+// there is no other panel to focus.
+func TestAPIStandaloneHasNoPanelNumbers(t *testing.T) {
+	model := APIModel{
+		endpoints: []frameworks.Endpoint{{Method: "GET", Path: "/x", Framework: "gin"}},
+		filtered:  []frameworks.Endpoint{{Method: "GET", Path: "/x", Framework: "gin"}},
+		apiConfig: APIConfig{GinURL: "http://localhost:8080"},
+		width:     120,
+		height:    30,
+	}
+	view := stripAnsi(model.View())
+	if strings.Contains(view, "[1]-") || strings.Contains(view, "[2]-") || strings.Contains(view, "[0]-") {
+		t.Fatalf("standalone api must not carry panel numbers:\n%s", view)
+	}
+	for _, want := range []string{"┌cadr api", "┌Endpoints", "┌Response"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("standalone api missing %q:\n%s", want, view)
+		}
+	}
+	lines := strings.Split(view, "\n")
+	if len(lines) != 30 {
+		t.Fatalf("standalone api has %d rows, want 30", len(lines))
+	}
+	for i, line := range lines {
+		if w := lipglossWidth(line); w != 120 {
+			t.Fatalf("row %d width = %d, want 120", i, w)
+		}
+	}
+}
+
+// Scrolling with j must reach the last response line: the scroll limit is
+// derived from the same row budget the View renders with (apiLayout).
+func TestAPIResponseScrollReachesLastLine(t *testing.T) {
+	var body []string
+	for i := 1; i <= 60; i++ {
+		body = append(body, "line-"+strconv.Itoa(i))
+	}
+	model := APIModel{
+		endpoints:    []frameworks.Endpoint{{Method: "GET", Path: "/x", Framework: "gin"}},
+		filtered:     []frameworks.Endpoint{{Method: "GET", Path: "/x", Framework: "gin"}},
+		apiConfig:    APIConfig{GinURL: "http://localhost:8080"},
+		width:        100,
+		height:       24,
+		screen:       FormScreen,
+		focusRight:   true,
+		rightTab:     TabResponse,
+		statusCode:   200,
+		latency:      time.Millisecond,
+		responseBody: strings.Join(body, "\n"),
+	}
+	// The last line is not visible before scrolling.
+	if strings.Contains(model.View(), "line-60") {
+		t.Fatal("the whole body cannot fit in a 24 row terminal")
+	}
+	for i := 0; i < 200; i++ {
+		res, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+		model = res.(APIModel)
+	}
+	view := model.View()
+	if !strings.Contains(view, "line-60") {
+		t.Fatalf("j must reach the last response line:\n%s", view)
+	}
+	if rows := strings.Split(view, "\n"); len(rows) != 24 {
+		t.Fatalf("scrolled view has %d rows, want 24", len(rows))
+	}
+	// k walks back toward the top.
+	for i := 0; i < 200; i++ {
+		res, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+		model = res.(APIModel)
+	}
+	if !strings.Contains(model.View(), "Status:") {
+		t.Fatal("k must return to the top of the response")
+	}
+}
+
+// The endpoint list trades vertical space back: one line per route, methods in
+// a fixed column so paths line up, and no rules between entries.
+func TestEndpointListOneLinePerEndpoint(t *testing.T) {
+	eps := []frameworks.Endpoint{
+		{Method: "GET", Path: "/api/v1/alpha", Framework: "gin"},
+		{Method: "POST", Path: "/api/v1/beta", Framework: "gin"},
+		{Method: "DELETE", Path: "/api/v1/gamma", Framework: "gin"},
+		{Method: "GET", Path: "/api/v1/delta", Framework: "gin"},
+	}
+	m := APIModel{endpoints: eps, filtered: eps, apiConfig: APIConfig{GinURL: "http://localhost:8080"}}
+	rows := strings.Split(stripAnsi(m.leftListView(8, 40)), "\n")
+	if len(rows) != 8 {
+		t.Fatalf("list height = %d, want 8", len(rows))
+	}
+	if !strings.Contains(rows[0], "Local Endpoints") {
+		t.Fatalf("header missing from row 0: %q", rows[0])
+	}
+	if !strings.Contains(rows[1], "GET") || !strings.Contains(rows[1], "/api/v1/alpha") {
+		t.Fatalf("first route missing from row 1: %q", rows[1])
+	}
+	if !strings.Contains(rows[2], "POST") || !strings.Contains(rows[2], "/api/v1/beta") {
+		t.Fatalf("second route missing from row 2: %q", rows[2])
+	}
+
+	// Paths start in the same cell on every row, whatever the verb length.
+	want := strings.Index(rows[1], "/api/v1/")
+	if want < 0 {
+		t.Fatalf("no path column in %q", rows[1])
+	}
+	for _, row := range rows[1:5] {
+		if !strings.Contains(row, "/api/v1/") {
+			t.Fatalf("row is not an endpoint entry: %q", row)
+		}
+		if got := strings.Index(row, "/api/v1/"); got != want {
+			t.Fatalf("path column drifted to %d (want %d): %q", got, want, row)
+		}
+		if strings.Contains(row, "─") {
+			t.Fatalf("no separators between entries: %q", row)
+		}
+	}
+	for i, row := range rows {
+		if w := lipglossWidth(row); w > 40 {
+			t.Fatalf("row %d is %d cells, want <= 40: %q", i, w, row)
+		}
+	}
+}
+
+// Only an endpoint that has been called grows a second (faint) stats line.
+func TestEndpointListStatsLineOnlyForCalledRoutes(t *testing.T) {
+	eps := []frameworks.Endpoint{
+		{Method: "GET", Path: "/a", Framework: "gin"},
+		{Method: "POST", Path: "/b", Framework: "gin"},
+	}
+	lastCalled := time.Now().Add(-5 * time.Minute).Format(time.RFC3339)
+	m := APIModel{
+		endpoints: eps,
+		filtered:  eps,
+		apiConfig: APIConfig{GinURL: "http://localhost:8080"},
+		cache: APICache{
+			endpointKey("POST", "/b"): {HitCount: 3, LastCalled: lastCalled},
+		},
+	}
+	rows := strings.Split(stripAnsi(m.leftListView(6, 40)), "\n")
+	if !strings.Contains(rows[1], "GET") || !strings.Contains(rows[1], "/a") {
+		t.Fatalf("first route should be one line: %q", rows[1])
+	}
+	if !strings.Contains(rows[2], "POST") || !strings.Contains(rows[2], "/b") {
+		t.Fatalf("second route missing: %q", rows[2])
+	}
+	if !strings.Contains(rows[3], "• 3 hits") || !strings.Contains(rows[3], "5m ago") {
+		t.Fatalf("called route should carry its stats line: %q", rows[3])
+	}
+	if strings.TrimSpace(rows[4]) != "" {
+		t.Fatalf("uncalled routes must not reserve a stats line: %q", rows[4])
+	}
+}
+
+// The cursor never leaves the visible window, even with mixed 1/2-row entries.
+func TestEndpointListKeepsSelectionVisible(t *testing.T) {
+	m := APIModel{apiConfig: APIConfig{GinURL: "http://localhost:8080"}}
+	m.cache = APICache{}
+	for i := 0; i < 20; i++ {
+		path := fmt.Sprintf("/api/v1/route-%02d", i)
+		m.endpoints = append(m.endpoints, frameworks.Endpoint{Method: "GET", Path: path, Framework: "gin"})
+		if i%3 == 0 {
+			m.cache[endpointKey("GET", path)] = SavedRequest{HitCount: 1, LastCalled: time.Now().Format(time.RFC3339)}
+		}
+	}
+	m.filtered = m.endpoints
+	m.selectedIdx = 10
+
+	view := stripAnsi(m.leftListView(6, 40))
+	rows := strings.Split(view, "\n")
+	if len(rows) != 6 {
+		t.Fatalf("list height = %d, want 6", len(rows))
+	}
+	if !strings.Contains(view, "/api/v1/route-10") {
+		t.Fatalf("selected route must stay visible:\n%s", view)
+	}
+	for i, row := range rows {
+		if w := lipglossWidth(row); w > 40 {
+			t.Fatalf("row %d is %d cells, want <= 40: %q", i, w, row)
+		}
+	}
+}
+
+// Long paths clip inside the tile instead of pushing the border out.
+func TestEndpointListClipsLongPaths(t *testing.T) {
+	m := APIModel{
+		endpoints: []frameworks.Endpoint{{Method: "GET", Path: "/" + strings.Repeat("very-long-segment/", 8), Framework: "gin"}},
+		filtered:  []frameworks.Endpoint{{Method: "GET", Path: "/" + strings.Repeat("very-long-segment/", 8), Framework: "gin"}},
+	}
+	rows := strings.Split(stripAnsi(m.leftListView(4, 24)), "\n")
+	for i, row := range rows {
+		if w := lipglossWidth(row); w > 24 {
+			t.Fatalf("row %d is %d cells, want <= 24: %q", i, w, row)
+		}
+	}
+	if !strings.Contains(rows[1], "…") {
+		t.Fatalf("a clipped path should end in an ellipsis: %q", rows[1])
+	}
+}
+
+// The global section shares the row shape: path when present, handler name
+// otherwise.
+func TestEndpointListGlobalRowsUsePathOrHandler(t *testing.T) {
+	ext := []frameworks.Endpoint{
+		{Method: "GET", Path: "http://x/users", Framework: "external"},
+		{Method: "GET", HandlerFunc: "fetchOrders", Framework: "external"},
+	}
+	m := APIModel{activeSection: 1, externalEndpoints: ext, filteredExternal: ext}
+	rows := strings.Split(stripAnsi(m.leftListView(5, 50)), "\n")
+	if !strings.Contains(rows[0], "Global Endpoints") {
+		t.Fatalf("global header missing: %q", rows[0])
+	}
+	if !strings.Contains(rows[1], "http://x/users") {
+		t.Fatalf("external path missing: %q", rows[1])
+	}
+	if !strings.Contains(rows[2], "fetchOrders") {
+		t.Fatalf("handler name should stand in for a missing path: %q", rows[2])
 	}
 }

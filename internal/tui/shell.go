@@ -42,11 +42,11 @@ func logTickCmd() tea.Cmd {
 const maxLogLines = 10000
 
 // logView is the deliberately plain screen 3: a top bar naming the project
-// and the command that produced the log, one big bordered box of raw log text,
-// and the same status bar chrome as the other screens.
+// and the command that produced the log, a title rule over raw log text, and
+// the same status rule/line chrome as the other screens.
 type logView struct {
 	path       string
-	offset     int64  // bytes of the log already consumed
+	offset     int64 // bytes of the log already consumed
 	lines      []string
 	runCmd     string // "cadr run ..." header line of the current log
 	follow     bool   // pinned to the bottom (default)
@@ -103,10 +103,11 @@ func (l *logView) tail() {
 	}
 }
 
-// visibleRows is the number of log body rows for a terminal of the given
-// height (top bar 2 + box borders 4 + status bar 3).
+// visibleRows is the number of log rows the [3]-Logs panel holds on a terminal
+// of the given height: identity panel (3) + panel borders (2) + status row (1)
+// are furniture.
 func (l logView) visibleRows(height int) int {
-	rows := height - 9
+	rows := height - 6
 	if rows < 1 {
 		rows = 1
 	}
@@ -170,73 +171,65 @@ func (m ShellModel) updateLogs(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (l logView) view(project string, width, height int) string {
-	// Top bar: project plus the command that produced the log.
-	title := faintStyle.Render("cadr") + faintStyle.Render(" | ") +
-		textStyle.Render(fitLine("project: "+project, width))
-	if l.runCmd != "" && width >= lipgloss.Width(title)+lipgloss.Width(l.runCmd)+6 {
-		title += faintStyle.Render("  |  ") + faintStyle.Render(l.runCmd)
-	}
-	topBar := lipgloss.NewStyle().
-		Width(width).
-		Border(lipgloss.NormalBorder(), false, false, true, false).
-		BorderForeground(lipgloss.Color("240")).
-		Render(title)
-
-	// Bottom bar: project + mode on the left, follow state and the switch
-	// hint on the right — mirroring the main TUI's status bar.
-	var statusRight string
-	if l.follow {
-		statusRight = lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Bold(true).Render("TAIL")
-	} else {
-		statusRight = lipgloss.NewStyle().Foreground(lipgloss.Color("208")).Bold(true).
-			Render(fmt.Sprintf("SCROLLED ↑%d", l.scrollFrom))
-	}
-	if width >= 80 {
-		statusRight += faintStyle.Render("  1 main · 2 api · 3 logs")
-	}
-	statusLeft := " " + textStyle.Render(project) + " · " +
-		lipgloss.NewStyle().Foreground(brightYellow).Render("logs")
-	gap := width - 4 - lipgloss.Width(statusLeft) - lipgloss.Width(statusRight) - 1
-	if gap < 1 {
-		gap = 1
-	}
-	bottomBar := paneBox("", false, []string{statusLeft + strings.Repeat(" ", gap) + statusRight}, width, 3)
-
-	boxHeight := height - lipgloss.Height(topBar) - lipgloss.Height(bottomBar)
-	bodyHeight := boxHeight - 4 // box borders + pill breathing rows
-	if bodyHeight < 1 {
-		bodyHeight = 1
-	}
-
+// bodyLines renders the visible slice of the log into the panel interior,
+// clipped (never wrapped) to the width available.
+func (l logView) bodyLines(width, rows int) []string {
+	clip := lipgloss.NewStyle().MaxWidth(width)
 	var body []string
 	if l.missing {
-		body = append(body, "  "+faintStyle.Render("no server logs yet — start your app with: cadr run <command>"))
-	} else {
-		l.clampScroll(bodyHeight)
-		total := len(l.lines)
-		start := total - bodyHeight
-		if !l.follow {
-			start -= l.scrollFrom
-		}
-		if start < 0 {
-			start = 0
-		}
-		for i := start; i < total; i++ {
-			// paneBox clips each line to the inner width, so long lines can
-			// never break the border.
-			body = append(body, l.lines[i])
-		}
+		body = append(body, faintStyle.Render("no server logs yet — start your app with: cadr run <command>"))
+		return body
 	}
-
-	return lipgloss.JoinVertical(lipgloss.Left,
-		topBar,
-		paneBox("Server Logs", true, body, width, boxHeight),
-		bottomBar)
+	l.clampScroll(rows)
+	total := len(l.lines)
+	start := total - rows
+	if !l.follow {
+		start -= l.scrollFrom
+	}
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < total; i++ {
+		body = append(body, l.lines[i])
+	}
+	for i, line := range body {
+		body[i] = clip.Render(line)
+	}
+	return body
 }
 
-// clipLogs was removed: paneBox clips each row to the box's inner width, so
-// long log lines can never push past the border.
+// view is the logs page in the same panel grammar as the workspace: identity
+// panel, one full-width [3]-Logs panel (long lines need the width) and the
+// status row. name is the project name the identity row leads with; live is the
+// shared live signal (nil when there is none).
+func (l logView) view(name string, live *bool, width, height int) string {
+	info := identityInfo{Name: name, Extra: l.runCmd, Live: live}
+	identity := panel("cadr", false,
+		[]string{identityLine(info, panelContentWidth(width))}, width, identityRows)
+
+	rows := l.visibleRows(height)
+	logs := panel("[3]-Logs", true, l.bodyLines(panelContentWidth(width), rows), width, rows+2)
+
+	var state string
+	if l.follow {
+		state = lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Bold(true).Render("TAIL")
+	} else {
+		state = lipgloss.NewStyle().Foreground(lipgloss.Color("208")).Bold(true).
+			Render(fmt.Sprintf("SCROLLED ↑%d", l.scrollFrom))
+	}
+	keys := faintStyle.Render(clipHelp("j/k scroll | G tail | "+digitHints(), width-2))
+
+	return lipgloss.JoinVertical(lipgloss.Top,
+		identity,
+		logs,
+		statusLine(keys, state, width))
+}
+
+// digitHints documents the digit bindings in the status row: the numbers focus
+// panels, so the chrome carries its own key map.
+func digitHints() string {
+	return "1 structure | 2 endpoints | 3 logs"
+}
 
 // ShellModel hosts the main TUI, the API explorer and the server-log screen in
 // one bubbletea program. Key presses go to the active screen; async messages
@@ -247,6 +240,11 @@ type ShellModel struct {
 	main   Model
 	api    APIModel
 	logs   logView
+
+	// liveProbe samples whether a traced app is connected to the listener the
+	// shell owns. Sampled at render, so the dot is always current. Nil means no
+	// live signal (no dot, no word).
+	liveProbe func() bool
 }
 
 func NewShell(g *graph.Graph, projectRoot string, endpoints []frameworks.Endpoint, config APIConfig, startScreen int, flow bool) ShellModel {
@@ -255,7 +253,8 @@ func NewShell(g *graph.Graph, projectRoot string, endpoints []frameworks.Endpoin
 		main:   NewModel(g, projectRoot),
 		api:    newAPIModel(endpoints, config, g, false),
 	}
-	shell.api.inShell = true
+	// Both sections name the same project.
+	shell.api.projectName = shell.main.projectName()
 	if flow {
 		shell.main.isMonitoring = true
 		shell.main.rightMode = ModeFlow
@@ -264,6 +263,7 @@ func NewShell(g *graph.Graph, projectRoot string, endpoints []frameworks.Endpoin
 	if startScreen != ScreenMain && startScreen != ScreenAPI && startScreen != ScreenLogs {
 		shell.active = ScreenMain
 	}
+	shell.syncAPITiles(shell.layout())
 	return shell
 }
 
@@ -285,17 +285,28 @@ func (m ShellModel) Init() tea.Cmd {
 }
 
 func (m ShellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	// The api model renders into the tiles this shell lays out, so its scroll
+	// budget always matches the panel actually drawn.
+	m.syncAPITiles(m.layout())
+
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
-		// Digit shortcuts switch screens — but never while a text input owns
-		// the keyboard, where "1"/"2"/"3" are just characters.
+		// The digits focus a section of the workspace page (1 structure,
+		// 2 endpoints) or open the logs page (3) — but never while a text
+		// input owns the keyboard, where they are just characters.
 		if key := msg.String(); !m.capturesText() {
 			switch key {
-			case "1", "2", "3":
+			case "1", "2":
 				n := int(key[0] - '0')
-				if n != m.active {
-					m.active = n
+				m.active = n
+				if n == ScreenMain {
+					m.main.focus = 0
+				} else {
+					m.api.focusRight = false
 				}
+				return m, nil
+			case "3":
+				m.active = ScreenLogs
 				return m, nil
 			}
 		}
@@ -363,15 +374,151 @@ func (m ShellModel) forwardMain(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m ShellModel) View() string {
+// shellLayout is the workbench budget plus the logs page, all derived from one
+// function so both pages and the api child share the same numbers.
+type shellLayout struct {
+	workbenchRects
+	Width  int
+	Height int
+	Logs   tile // the [3]-Logs panel
+}
+
+// layout derives every rect this shell draws: the two workspace columns, the
+// section tiles, the logs page and the status row.
+func (m ShellModel) layout() shellLayout {
+	w, h := m.main.width, m.main.height
+	lay := shellLayout{workbenchRects: workbench(w, h, true), Width: w, Height: h}
+	lay.Logs = tile{W: w, H: h - identityRows - 1}
+	if lay.Logs.H < 3 {
+		lay.Logs.H = 3
+	}
+	return lay
+}
+
+// syncAPITiles injects the rects the api model is rendered into, so the
+// explorer's response scroll and body width come from the same layout the
+// panel is drawn with.
+func (m *ShellModel) syncAPITiles(lay shellLayout) {
+	left := lay.Left1
+	if lay.twoTiles() {
+		left = lay.Left2
+	}
+	m.api.tileLeftW, m.api.tileLeftH = left.W, left.H
+	m.api.tileContentW, m.api.tileContentH = lay.Content.W, lay.Content.H
+}
+
+// muteSections quiets the selection bars of every section except the one that
+// owns the keyboard, so exactly one panel reads as focused.
+func (m *ShellModel) muteSections() {
+	m.main.sectionMuted = m.active != ScreenMain
+	m.api.sectionMuted = m.active != ScreenAPI
+}
+
+// workspaceKeys is the left half of the workspace status row: the focused
+// section's keys plus the digit map.
+func (m ShellModel) workspaceKeys() string {
+	keys := m.main.keysLine()
+	if m.active == ScreenAPI {
+		keys = m.api.keysLine()
+	}
+	return keys + " | " + digitHints()
+}
+
+// identityTitle is the identity panel's title. The row is built separately by
+// identityInfo: the title carries the tool name, the row the project and state.
+func (m ShellModel) identityTitle() string {
+	if m.active == ScreenAPI {
+		return "cadr api"
+	}
+	return "cadr"
+}
+
+// identityInfo builds the one content row from the focused section: the same
+// project name and live dot in every section, the section's own state in
+// between.
+func (m ShellModel) identityInfo() identityInfo {
+	live := liveState(m.liveProbe)
 	switch m.active {
 	case ScreenAPI:
-		return m.api.View()
+		info := m.api.identityInfo()
+		info.Name = m.main.projectName()
+		info.Live = live
+		return info
 	case ScreenLogs:
-		return m.logs.view(m.main.projectPath, m.main.width, m.main.height)
+		return identityInfo{Name: m.main.projectName(), Extra: m.logs.runCmd, Live: live}
 	default:
-		return m.main.View()
+		info := identityInfo{Name: m.main.projectName(), Extra: m.main.languages, Live: live}
+		if m.main.funcCount > 0 {
+			info.Counts = fmt.Sprintf("%d fn", m.main.funcCount)
+		}
+		return info
 	}
+}
+
+// contentPanel is the [0] tile: the focused section's content (preview, flow,
+// impact, response or call graph).
+func (m ShellModel) contentPanel(rect tile) string {
+	if m.active == ScreenAPI {
+		return panel("[0]-"+m.api.contentPanelTitle(), m.api.focusRight,
+			strings.Split(m.api.contentPanelView(innerRows(rect.H), panelContentWidth(rect.W)), "\n"),
+			rect.W, rect.H)
+	}
+	return panel("[0]-"+rightPaneTitle(m.main.rightMode, m.main.impactCallees), m.main.focus == 1,
+		m.main.contentLines(panelContentWidth(rect.W), innerRows(rect.H)), rect.W, rect.H)
+}
+
+func (m ShellModel) View() string {
+	if m.main.width == 0 || m.main.height == 0 {
+		return "Initializing..."
+	}
+	lay := m.layout()
+	// Render from a copy so the api child sees the tiles even on the first
+	// frame, before Update has run. Only the section that owns the keyboard
+	// paints its selection bars; the other keeps its cursor but stays quiet, so
+	// exactly one panel reads as focused.
+	m.syncAPITiles(lay)
+	m.muteSections()
+
+	if m.active == ScreenLogs {
+		return m.logs.view(m.main.projectName(), liveState(m.liveProbe), lay.Width, lay.Height)
+	}
+
+	rects := lay.workbenchRects
+	identity := panel(m.identityTitle(), false,
+		[]string{identityLine(m.identityInfo(), panelContentWidth(rects.Identity.W))},
+		rects.Identity.W, rects.Identity.H)
+
+	tree := panel("[1]-Structure", m.active == ScreenMain && m.main.focus == 0,
+		m.main.treeLines(panelContentWidth(rects.Left1.W), innerRows(rects.Left1.H)),
+		rects.Left1.W, rects.Left1.H)
+
+	leftTile := rects.Left1
+	if rects.twoTiles() {
+		leftTile = rects.Left2
+	}
+	apiLeft := panel("[2]-"+m.api.leftPanelTitle(), m.active == ScreenAPI && !m.api.focusRight,
+		strings.Split(m.api.leftPanelView(innerRows(leftTile.H), panelContentWidth(leftTile.W)), "\n"),
+		leftTile.W, leftTile.H)
+
+	var leftCols []string
+	leftCols = append(leftCols, identity)
+	switch {
+	case rects.twoTiles():
+		leftCols = append(leftCols, tree, apiLeft)
+	case m.active == ScreenAPI:
+		leftCols = append(leftCols, apiLeft)
+	default:
+		leftCols = append(leftCols, tree)
+	}
+
+	body := lipgloss.JoinHorizontal(lipgloss.Top,
+		lipgloss.JoinVertical(lipgloss.Top, leftCols...),
+		m.contentPanel(rects.Content))
+
+	keys := faintStyle.Render(clipHelp(m.workspaceKeys(), lay.Width-2))
+	return lipgloss.JoinVertical(lipgloss.Top,
+		body,
+		statusLine(keys, m.main.traceState(), lay.Width))
 }
 
 // ShellOptions configures StartUnified.
@@ -403,6 +550,7 @@ func StartUnified(g *graph.Graph, projectRoot string, endpoints []frameworks.End
 	})
 	if listener != nil {
 		defer listener.Close()
+		shell.liveProbe = func() bool { return listener.Active() > 0 }
 	}
 
 	// Live filesystem watcher for instant diff updates from external editors
