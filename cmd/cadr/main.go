@@ -33,6 +33,10 @@ import (
 
 var _ = agents.DetectLanguage // reference to avoid unused import
 
+// version is set at build time by goreleaser's default ldflags
+// (-X main.version={{.Version}}); a plain `go build` prints "dev".
+var version = "dev"
+
 func main() {
 	// Hidden -toolexec entry point: `cadr tool-wrap <tool> [args...]`. This must
 	// run before flag stripping so wrapper arguments are never reinterpreted.
@@ -398,7 +402,7 @@ func main() {
 		runTraceCmd(os.Args[2:])
 
 	case "version", "--version", "-v":
-		fmt.Println("cadr version 0.5.0")
+		fmt.Println("cadr version " + version)
 
 	default:
 		fmt.Println("unknown command:", command)
