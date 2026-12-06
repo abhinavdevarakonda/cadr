@@ -398,7 +398,7 @@ func main() {
 		runTraceCmd(os.Args[2:])
 
 	case "version", "--version", "-v":
-		fmt.Println("cadr version 0.4.0")
+		fmt.Println("cadr version 0.5.0")
 
 	default:
 		fmt.Println("unknown command:", command)

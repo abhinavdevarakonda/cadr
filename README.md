@@ -245,8 +245,8 @@ Core controls:
   - Static Graph: Function declarations, arrow functions, class methods (`.ts`/`.tsx` parsed with the TypeScript grammars).
   - Dynamic Tracing: entry-only call events via NODE_OPTIONS (regex source instrumentation; no durations/call tree yet).
   - Frameworks: Express, Fastify, and Koa-router routes — verbs, `app.all`, `app.use`/`fastify.register` prefixes, array paths, and const/concat paths. NestJS is not yet supported.
-- **C / C++**
-  - Static Graph: Functions, declarations, and call references.
+- **C**
+  - Static Graph: Functions, declarations, and call references (`.c` and `.h`; C++ files are not scanned).
   - Dynamic Tracing: In roadmap (`-finstrument-functions`).
 
 ---
