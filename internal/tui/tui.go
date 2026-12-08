@@ -1972,6 +1972,7 @@ func (m Model) helpOverlay() string {
 	add("")
 	header("Panels")
 	add("")
+	key("0", "focus the content panel")
 	key("1", "focus the structure panel")
 	key("2", "focus the endpoints panel")
 	key("3", "open the logs page")

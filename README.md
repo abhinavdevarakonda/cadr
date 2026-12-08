@@ -131,12 +131,12 @@ Runs the command and saves structured trace events to `.cadr/traces/` for queryi
 | `cadr` | — | Identity row: `project · section state · ● live` |
 | `[1]-Structure` | `1` | Codebase tree (impact / flow markers) |
 | `[2]-Endpoints` | `2` | Endpoint list (one line per route, a second faint line only when that route has hits), or `Request Builder` on the form screen |
-| `[0]-Preview` | — | Content panel of the focused section: Preview / Impact / Flow, or Response / Call Graph |
+| `[0]-Preview` | `0` | Content panel of the focused section: Preview / Impact / Flow, or Response / Call Graph |
 | `[3]-Logs` | `3` | Tail of `.cadr/cache/server.log`, written by `cadr run` |
 
 Notes:
 
-1. `1` focuses the structure panel, `2` focuses the endpoints panel, `3` opens the logs page. `1` and `2` never reflow the layout — only the accent border moves. While the TUI is in search or form editing, the digits are typed as text.
+1. `1` focuses the structure panel, `2` focuses the endpoints panel, `0` focuses the content panel, `3` opens the logs page. `0`, `1` and `2` never reflow the layout — only the accent border moves. While the TUI is in search or form editing, the digits are typed as text.
 2. The identity row starts with the project directory name, then the focused section's state: `myproj · 210 fn ● live · go, js, py` on `1`, `myproj · 9 ep ● live · http://localhost:8080` on `2`, `myproj · ● live · cadr run "go run ."` on the logs page. Languages are file extensions. The row is clipped from the right: languages/URL first, then the project name; the counts and the live dot never drop.
 3. The live dot means a traced app is connected to the listener (`cadr run`, `cadr rec`): `● live` while it runs, `○ offline` after it exits. Standalone `cadr api` has no listener, so it shows no dot.
 4. `?` shows the full keybinding overlay.
@@ -222,6 +222,7 @@ Core controls:
 | `a` | Diffs | Acknowledge selected file diff |
 | `A` | Diffs | Acknowledge all file diffs |
 | `/` | Global | Fuzzy search symbols and files |
+| `0` | Unified Shell | Focus the content panel of the focused section (no layout reflow) |
 | `1` / `2` | Unified Shell | Focus the structure / endpoints panel (no layout reflow) |
 | `3` | Unified Shell | Open the server logs page |
 | `?` | Global | Show / hide keybinding overlay |

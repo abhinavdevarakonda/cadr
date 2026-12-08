@@ -43,7 +43,8 @@ func updateShell(t *testing.T, m ShellModel, msg tea.Msg) ShellModel {
 }
 
 // The digits are panel keys: 1 and 2 focus a section of the same workspace page
-// (and reset that section to its left tile), 3 opens the logs page.
+// (and reset that section to its left tile), 0 focuses that section's content
+// tile, 3 opens the logs page.
 func TestShellDigitsFocusPanels(t *testing.T) {
 	shell := newTestShell(t)
 	shell = updateShell(t, shell, tea.WindowSizeMsg{Width: 120, Height: 32})
@@ -76,10 +77,31 @@ func TestShellDigitsFocusPanels(t *testing.T) {
 		t.Fatalf("pressing 3 should open the logs page, got %d", shell.active)
 	}
 
+	// 0 is a no-op on the logs page: there is no [0] content tile to focus.
+	shell = updateShell(t, shell, keyMsg('0'))
+	if shell.active != ScreenLogs {
+		t.Fatalf("pressing 0 on the logs page should stay put, got %d", shell.active)
+	}
+
 	// 1 leaves the logs page and lands back on the workspace.
 	shell = updateShell(t, shell, keyMsg('1'))
 	if shell.active != ScreenMain {
 		t.Fatalf("pressing 1 from logs should return to the workspace, got %d", shell.active)
+	}
+
+	// 0 focuses the content tile of whichever section is active.
+	shell = updateShell(t, shell, keyMsg('0'))
+	if shell.main.focus != 1 {
+		t.Fatalf("pressing 0 should focus the workspace content tile, focus=%d", shell.main.focus)
+	}
+
+	shell = updateShell(t, shell, keyMsg('2'))
+	shell = updateShell(t, shell, keyMsg('0'))
+	if shell.active != ScreenAPI {
+		t.Fatalf("pressing 0 should not leave the api section, got %d", shell.active)
+	}
+	if !shell.api.focusRight {
+		t.Fatal("pressing 0 should focus the api content tile")
 	}
 }
 
@@ -388,7 +410,7 @@ func TestHelpOverlayDescribesPanelBindings(t *testing.T) {
 	m.width, m.height = 120, 40
 	m.showHelp = true
 	view := stripAnsi(m.View())
-	for _, want := range []string{"focus the structure panel", "focus the endpoints panel", "open the logs page"} {
+	for _, want := range []string{"focus the content panel", "focus the structure panel", "focus the endpoints panel", "open the logs page"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("help overlay missing %q:\n%s", want, view)
 		}

@@ -228,7 +228,7 @@ func (l logView) view(name string, live *bool, width, height int) string {
 // digitHints documents the digit bindings in the status row: the numbers focus
 // panels, so the chrome carries its own key map.
 func digitHints() string {
-	return "1 structure | 2 endpoints | 3 logs"
+	return "0 content | 1 structure | 2 endpoints | 3 logs"
 }
 
 // ShellModel hosts the main TUI, the API explorer and the server-log screen in
@@ -296,6 +296,17 @@ func (m ShellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// input owns the keyboard, where they are just characters.
 		if key := msg.String(); !m.capturesText() {
 			switch key {
+			case "0":
+				// 0 focuses the [0] content tile of whichever section is
+				// active. The logs page has no content tile, so it stays put.
+				switch m.active {
+				case ScreenMain:
+					m.main.focus = 1
+					m.main.rightSelected = 0
+				case ScreenAPI:
+					m.api.focusRight = true
+				}
+				return m, nil
 			case "1", "2":
 				n := int(key[0] - '0')
 				m.active = n
