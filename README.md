@@ -197,6 +197,8 @@ Core controls:
 - `f`: Toggle Follow Live (keeps the tree focused on active functions or lets you browse freely).
 - `Enter`: Open the selected file, directory, or function directly in your `$EDITOR` at that exact line.
 - `H` / `L`: In Flow, step backward and forward through the execution history.
+- `m`: In Flow, mark or unmark the selected row with a `⚑` flag.
+- `[` / `]`: In Flow, jump to the previous / next marked row. `M` clears all marks.
 - `c`: Collapse all folders to the root. Press again to restore previous expansion state.
 - `a`: Acknowledge file changes in the diff view.
 - `?`: Show the in-app keybinding overlay.
@@ -219,6 +221,9 @@ Core controls:
 | `f` | Global | Toggle auto-follow for active execution nodes |
 | `c` | Left Pane | Toggle collapse all / restore folder expansion |
 | `H` / `L` | Flow | Step backward / forward through execution playhead |
+| `m` | Flow | Mark / unmark the selected row (`⚑`) |
+| `[` / `]` | Flow | Jump to the previous / next marked row |
+| `M` | Flow | Clear all marks |
 | `a` | Diffs | Acknowledge selected file diff |
 | `A` | Diffs | Acknowledge all file diffs |
 | `/` | Global | Fuzzy search symbols and files |

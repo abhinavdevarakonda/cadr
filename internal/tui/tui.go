@@ -54,6 +54,10 @@ var (
 	// errStyle marks a function where the traced run crashed.
 	errStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Bold(true)
 
+	// markStyle is the Flow pane's bookmark flag. Orange so it never reads as
+	// the yellow playhead or the red error badge.
+	markStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("208")).Bold(true)
+
 	// icon config
 	useNerdIcons = true
 
@@ -108,6 +112,12 @@ type Model struct {
 	seenErrs     map[string]bool // crash record already applied
 	errText      string          // most recent crash message, right-pane footer
 	rightScroll  int
+
+	// marks bookmarks history rows in the Flow pane (`m` / `[` / `]` / `M`).
+	// Keyed by history index because history is append-only today; if history
+	// eviction ever lands, groupMarked/markCount/toggleMark/jumpMark are the only
+	// places that need re-keying (a monotonic row id or (ctx, span)).
+	marks map[int]bool
 
 	// Tree view bookkeeping (parallel to history, enter events only).
 	depths      []int
@@ -183,6 +193,7 @@ func NewModel(g *graph.Graph, projectRoot string) Model {
 		errored:       make(map[string]bool),
 		erroredRows:   make(map[int]bool),
 		seenErrs:      make(map[string]bool),
+		marks:         make(map[int]bool),
 		lastAtDepth:   make(map[string]map[int]int),
 		spanIndex:     make(map[int64]int),
 		spanCtx:       make(map[int64]string),
@@ -954,6 +965,63 @@ func (m *Model) flowStep(delta int) {
 	m.syncToHistory()
 }
 
+// groupMarked reports whether any history row in the display row is marked: a
+// mark on a hidden member of a collapsed run marks the `name ×N` row, because
+// that is the row the user can see.
+func (m *Model) groupMarked(g flowGroup) bool {
+	for i := g.start; i <= g.end; i++ {
+		if m.marks[i] {
+			return true
+		}
+	}
+	return false
+}
+
+// markCount is the number of marked history rows, for the status row.
+func (m *Model) markCount() int {
+	return len(m.marks)
+}
+
+// toggleMark marks or unmarks the playhead's row. Marking exists in the Flow
+// pane only; there is nothing bookmarkable in Preview or Impact.
+func (m *Model) toggleMark() {
+	if m.rightMode != ModeFlow || len(m.history) == 0 {
+		return
+	}
+	if m.playhead < 0 || m.playhead >= len(m.history) {
+		return
+	}
+	if m.marks[m.playhead] {
+		delete(m.marks, m.playhead)
+		return
+	}
+	m.marks[m.playhead] = true
+}
+
+// jumpMark moves the playhead to the next (delta 1) or previous (delta -1)
+// marked display row, clamped at the ends — no wrap. The playhead lands on the
+// target group's first history index and live tracking stops for the same
+// reason `H` stops it: otherwise the next trace event drags the playhead back to
+// the newest row and the jump is invisible.
+func (m *Model) jumpMark(delta int) {
+	if m.markCount() == 0 {
+		return
+	}
+	groups := m.flowGroups()
+	if len(groups) == 0 {
+		return
+	}
+	cur := flowGroupIndex(groups, m.playhead)
+	for k := cur + delta; k >= 0 && k < len(groups); k += delta {
+		if m.groupMarked(groups[k]) {
+			m.playhead = groups[k].start
+			m.isLive = false
+			m.syncToHistory()
+			return
+		}
+	}
+}
+
 // renderFlowRow renders one display row: a single history row, or a collapsed
 // run (`name ×N [Σ total]`, heat from the run's max self-time, cursor when the
 // playhead is anywhere inside the run). Bars/connector come from the run's last
@@ -1021,6 +1089,12 @@ func (m *Model) renderFlowRow(g flowGroup) string {
 		name += " " + faintStyle.Render("self "+fmtDurTUI(self))
 	}
 	line := fmt.Sprintf("%s#%d %s%s%s", cursor, g.start+1, bars, conn, name)
+	// The flag is applied outside the focus/error wrap so a selected or failed row
+	// keeps the marker's own colour instead of inheriting the row's.
+	mark := ""
+	if m.groupMarked(g) {
+		mark = markStyle.Render("⚑ ")
+	}
 	if focused {
 		// Red must survive the focus glow, or the failing row loses its colour
 		// exactly when it is selected.
@@ -1030,7 +1104,7 @@ func (m *Model) renderFlowRow(g flowGroup) string {
 			line = glowStyle.Render(line)
 		}
 	}
-	return line
+	return mark + line
 }
 
 func fmtDurTUI(ns int64) string {
@@ -1455,6 +1529,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.playhead++
 				m.syncToHistory()
 			}
+		case "m":
+			m.toggleMark()
+		case "]":
+			m.jumpMark(1)
+		case "[":
+			m.jumpMark(-1)
+		case "M":
+			if m.rightMode == ModeFlow && len(m.marks) > 0 {
+				m.marks = make(map[int]bool)
+			}
 		}
 	case TraceErrorsMsg:
 		m.applyTraceErrors(msg.Errors)
@@ -1614,6 +1698,9 @@ func (m Model) traceState() string {
 	}
 	if m.width >= 80 {
 		state += " " + faintStyle.Render(fmt.Sprintf("Hit %d/%d", m.playhead+1, len(m.history)))
+		if n := m.markCount(); n > 0 {
+			state += " " + faintStyle.Render(fmt.Sprintf("⚑ %d", n))
+		}
 	}
 	return state
 }
@@ -1981,6 +2068,12 @@ func (m Model) helpOverlay() string {
 	add("")
 	key("H/L", "scrub history")
 	key("f", "follow mode")
+	add("")
+	header("Flow marks")
+	add("")
+	key("m", "mark / unmark the selected row")
+	key("[ / ]", "jump to previous / next mark")
+	key("M", "clear all marks")
 	add("")
 	add(faintStyle.Render("       press ? to close"))
 
