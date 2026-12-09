@@ -45,3 +45,6 @@ cadr.yaml
 # agents
 .agents/
 .pi/
+
+# personal release tooling
+scripts/
