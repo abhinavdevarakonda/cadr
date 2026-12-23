@@ -21,6 +21,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Routing;
@@ -127,7 +128,7 @@ namespace Cadr
             if (Get(payload, "exception") is Exception e && (request == null || !request.Reported))
             {
                 if (request != null) request.Reported = true;
-                Failures.Report(e);
+                Sender.Add(new Event { Failures = new[] { e } });
             }
             if (name is Ended or Unhandled && request != null) End(context, request);
         }
@@ -163,10 +164,8 @@ namespace Cadr
 
             // An app that catches an exception and answers 500 itself raises no event.
             if (request.Reported || context.Response.StatusCode < 500) return;
-            Exception[] thrown;
-            lock (request.Thrown) thrown = request.Thrown.ToArray();
-            var cause = thrown.LastOrDefault(e => Failures.Frames(e).Count > 0);
-            if (cause != null) Failures.Report(cause);
+            lock (request.Thrown)
+                if (request.Thrown.Count > 0) Sender.Add(new Event { Failures = request.Thrown.ToArray() });
         }
 
         static void Remember(Exception e)
@@ -193,8 +192,11 @@ namespace Cadr
     {
         // Written in the format of a .NET crash, which cadr reads from stderr. The app's
         // own log may go to stdout, a file, or nowhere.
-        public static void Report(Exception e)
+        public static void Report(Exception[] candidates)
         {
+            // With several to choose from, the last one that passed through project code.
+            var e = candidates.Length == 1 ? candidates[0] : candidates.LastOrDefault(c => Frames(c).Count > 0);
+            if (e == null) return;
             var text = new StringBuilder("Request exception. ").Append(Title(e));
             for (var inner = e.InnerException; inner != null; inner = inner.InnerException) text.Append(" ---> ").Append(Title(inner));
             text.AppendLine();
@@ -378,13 +380,15 @@ namespace Cadr
 
     // --- Transport ---
 
-    // Without a handler, the event ends the span.
+    // Without a handler, the event ends the span. Failures are written to stderr: the
+    // sender thread does it because reading the debug symbols takes a while.
     sealed class Event
     {
         public Handler Handler;
         public string Context;
         public long Span, Sequence, Time;
         public Dictionary<string, string> Args;
+        public Exception[] Failures;
     }
 
     static class Sender
@@ -395,7 +399,6 @@ namespace Cadr
         static readonly Thread thread = new Thread(Run) { IsBackground = true, Name = "cadr" };
         static int started;
         static long sequence;
-        static volatile bool connected;
 
         public static void Start()
         {
@@ -408,7 +411,7 @@ namespace Cadr
         static void Finish()
         {
             queue.CompleteAdding();
-            if (connected || localOnly) thread.Join(1000);
+            thread.Join(1000);
         }
 
         // Never waits. When the queue is full the event is lost, and cadr notices the
@@ -417,46 +420,63 @@ namespace Cadr
         {
             Start();
             e.Time = Stopwatch.GetElapsedTime(start).Ticks * 100;
-            e.Sequence = Interlocked.Increment(ref sequence);
+            if (e.Failures == null) e.Sequence = Interlocked.Increment(ref sequence);
             try { queue.TryAdd(e); } catch (InvalidOperationException) { }
         }
 
+        // Events wait here until cadr is listening. Failures only go to stderr, so
+        // neither a missing cadr nor a slow connection attempt holds them up.
         static void Run()
         {
             Socket socket = null;
-            Event pending = null;
+            Task<Socket> connecting = null;
+            var waiting = new Queue<Event>();
             while (true)
             {
                 try
                 {
-                    if (!localOnly && (socket == null || socket.Poll(0, SelectMode.SelectRead) && socket.Available == 0))
+                    if (socket != null && socket.Poll(0, SelectMode.SelectRead) && socket.Available == 0) throw new IOException("closed");
+                    if (!localOnly && socket == null)
                     {
-                        connected = false;
-                        socket?.Dispose();
-                        socket = null;
-                        socket = Connect();
-                        connected = true;
-                        Console.Error.WriteLine("cadr: Connected to monitor.");
+                        connecting ??= Task.Run(ConnectWhenReady);
+                        if (connecting.IsCompleted)
+                        {
+                            socket = connecting.Result;
+                            connecting = null;
+                            if (socket != null) Console.Error.WriteLine("cadr: Connected to monitor.");
+                        }
                     }
-                    if (pending == null && !queue.TryTake(out pending, 1000))
-                    {
-                        if (queue.IsCompleted) return;
-                        continue;
-                    }
-                    byte[] line = Json(pending);
-                    if (localOnly) Console.Error.Write(Encoding.UTF8.GetString(line));
-                    else for (int sent = 0; sent < line.Length;) sent += socket.Send(line, sent, line.Length - sent, SocketFlags.None);
-                    pending = null;
+                    for (; waiting.Count > 0 && (localOnly || socket != null); waiting.Dequeue()) Send(socket, waiting.Peek());
                 }
-                catch (Exception)
+                catch (Exception) { socket?.Dispose(); socket = null; continue; }
+
+                if (!queue.TryTake(out var next, socket == null && !localOnly ? 100 : 1000))
                 {
-                    connected = false;
-                    socket?.Dispose();
-                    socket = null;
-                    if (queue.IsAddingCompleted) return;
-                    Thread.Sleep(1000);
+                    if (queue.IsCompleted) return;
+                    continue;
                 }
+                if (next.Failures == null)
+                {
+                    waiting.Enqueue(next);
+                    if (waiting.Count > 10000) waiting.Dequeue();
+                    continue;
+                }
+                try { Failures.Report(next.Failures); } catch (Exception e) { Log.Warn(e); }
             }
+        }
+
+        // Null when cadr is not listening; the caller then tries again.
+        static async Task<Socket> ConnectWhenReady()
+        {
+            try { return Connect(); }
+            catch (Exception) { await Task.Delay(1000); return null; }
+        }
+
+        static void Send(Socket socket, Event e)
+        {
+            byte[] line = Json(e);
+            if (socket == null) { Console.Error.Write(Encoding.UTF8.GetString(line)); return; }
+            for (int sent = 0; sent < line.Length;) sent += socket.Send(line, sent, line.Length - sent, SocketFlags.None);
         }
 
         static Socket Connect()
