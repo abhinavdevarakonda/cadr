@@ -1,6 +1,7 @@
 package csharp
 
 import (
+	"regexp"
 	"strings"
 
 	sitter "github.com/smacker/go-tree-sitter"
@@ -71,12 +72,16 @@ func (f *File) collectLocals(node *sitter.Node, scope Scope, function, block *si
 			add(left, block, l)
 		}
 	case "parameter":
-		add(node.ChildByFieldName("name"), function, local{typ: newTypeRef(node.ChildByFieldName("type"), scope)})
+		l := local{typ: newTypeRef(node.ChildByFieldName("type"), scope)}
+		if list := node.Parent(); l.typ == nil && list != nil && list.NamedChildCount() == 1 && list.NamedChild(0).Equal(node) && isLambda(function) {
+			l.init, l.element = lambdaSource(f, function), true
+		}
+		add(node.ChildByFieldName("name"), function, l)
 	case "parameter_list":
 		// `params T[] rest` has no node of its own.
 		add(node.ChildByFieldName("name"), function, local{typ: newTypeRef(node.ChildByFieldName("type"), scope)})
 	case "implicit_parameter":
-		add(node, function, local{})
+		add(node, function, local{init: lambdaSource(f, function), element: true})
 	case "field_declaration", "event_field_declaration":
 		// Members, not locals; their initialisers may still declare lambdas.
 		if decl := childOfType(node, "variable_declaration"); decl != nil {
@@ -94,7 +99,11 @@ func (f *File) collectLocals(node *sitter.Node, scope Scope, function, block *si
 			add(v.ChildByFieldName("name"), block, l)
 		}
 	case "declaration_pattern", "declaration_expression", "recursive_pattern", "catch_declaration":
-		add(node.ChildByFieldName("name"), block, local{typ: newTypeRef(node.ChildByFieldName("type"), scope)})
+		l := local{typ: newTypeRef(node.ChildByFieldName("type"), scope)}
+		if is := node.Parent(); l.typ == nil && is != nil && is.Type() == "is_pattern_expression" {
+			l.init = is.ChildByFieldName("expression") // `x is { } found`
+		}
+		add(node.ChildByFieldName("name"), block, l)
 	case "tuple_pattern":
 		for i := 0; i < int(node.NamedChildCount()); i++ {
 			if c := node.NamedChild(i); c.Type() == "identifier" {
@@ -185,7 +194,7 @@ func (p *Project) typeOfName(n *sitter.Node, scope Scope, depth int) *typeRef {
 	}
 	for t := scope.Type; t != nil; t = t.Outer {
 		if p.hasMember(t, name) {
-			return p.member(t, name, nil)
+			return p.member(t, name, selfRef(Scope{File: scope.File, Namespace: t.Namespace, Type: t}))
 		}
 	}
 	ref := &typeRef{name: name, scope: scope}
@@ -245,7 +254,7 @@ func (p *Project) typeOfCall(n *sitter.Node, scope Scope, depth int) *typeRef {
 		if m.generic {
 			return nil
 		}
-		return substitute(m.returns, m.Type, base)
+		return substitute(m.returns, m.Type, p.viewAs(base, m.Type))
 	}
 	if nameNode == nil {
 		return nil
@@ -260,7 +269,65 @@ func (p *Project) typeOfCall(n *sitter.Node, scope Scope, depth int) *typeRef {
 	if receiver == nil {
 		return opaque
 	}
+	if ref := sequenceCall(base, simpleName(scope.File, nameNode)); ref != nil {
+		return ref
+	}
 	return throughFramework(base)
+}
+
+var (
+	// LINQ and EF Core calls that return another sequence of the same items.
+	sameItems = regexp.MustCompile(`^(Where|OrderBy|OrderByDescending|Order|ThenBy|ThenByDescending|Skip|SkipWhile|Take|TakeWhile|` +
+		`Distinct|DistinctBy|Reverse|Concat|Union|Except|Intersect|Append|Prepend|ToList|ToArray|ToHashSet|FindAll|` +
+		`AsEnumerable|AsQueryable|AsNoTracking|AsParallel|Include|ThenInclude)(Async)?$`)
+	// ... and those that return one of the items.
+	oneItem = regexp.MustCompile(`^(First|FirstOrDefault|Single|SingleOrDefault|Last|LastOrDefault|ElementAt|ElementAtOrDefault|` +
+		`MinBy|MaxBy|Find|Peek|Dequeue|Pop)(Async)?$`)
+	// Calls whose lambda receives an item first.
+	perItem = regexp.MustCompile(`^(Select|SelectMany|Where|Any|All|Count|LongCount|Sum|Min|Max|Average|First|FirstOrDefault|Single|SingleOrDefault|` +
+		`Last|LastOrDefault|OrderBy|OrderByDescending|ThenBy|ThenByDescending|GroupBy|ToDictionary|ToLookup|SkipWhile|TakeWhile|` +
+		`DistinctBy|MinBy|MaxBy|ForEach|Find|FindAll|FindIndex|FindLast|Exists|TrueForAll|RemoveAll|ConvertAll)(Async)?$`)
+)
+
+// sequenceCall types the framework calls that pass collection items through.
+func sequenceCall(base *typeRef, name string) *typeRef {
+	if name == "ConfigureAwait" {
+		return base
+	}
+	if base == nil || len(base.args) != 1 || base.simple() == "Task" {
+		return nil
+	}
+	var ref *typeRef
+	switch {
+	case sameItems.MatchString(name):
+		ref = &typeRef{name: "IEnumerable", args: base.args, arity: 1, scope: base.scope}
+	case oneItem.MatchString(name):
+		ref = base.args[0]
+	default:
+		return nil
+	}
+	if strings.HasSuffix(name, "Async") {
+		ref = &typeRef{name: "Task", args: []*typeRef{ref}, arity: 1, scope: base.scope}
+	}
+	return ref
+}
+
+// lambdaSource returns the collection whose items a lambda's first parameter
+// takes, as in `books.Where(b => ...)`, or nil.
+func lambdaSource(f *File, lambda *sitter.Node) *sitter.Node {
+	argument := lambda.Parent()
+	if argument == nil || argument.Type() != "argument" || argument.Parent() == nil {
+		return nil
+	}
+	call := argument.Parent().Parent()
+	if call == nil || call.Type() != "invocation_expression" {
+		return nil
+	}
+	receiver, name := splitCall(call.ChildByFieldName("function"))
+	if !perItem.MatchString(simpleName(f, name)) {
+		return nil
+	}
+	return receiver
 }
 
 // elementOf is the type of one item of a collection.

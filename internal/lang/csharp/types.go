@@ -259,15 +259,34 @@ func (p *Project) implementations(t *Type) []*Type {
 	return p.derived(t)
 }
 
-// member finds a field or property on t or its bases. generic arguments of the
-// receiver replace the type parameters of t.
+// member finds a field or property on t or its bases. Generic arguments of the
+// receiver replace the type parameters of the class that declares it.
 func (p *Project) member(t *Type, name string, receiver *typeRef) *typeRef {
 	for _, c := range p.closure(t) {
 		if ref, ok := c.members[name]; ok {
 			if ref == nil {
 				return nil
 			}
-			return substitute(ref, c, receiver)
+			return substitute(ref, c, p.viewAs(receiver, c))
+		}
+	}
+	return nil
+}
+
+// viewAs is the reference to base as seen from a value of type ref: for
+// `class Books : Repo<Book>`, a Books is a Repo<Book>.
+func (p *Project) viewAs(ref *typeRef, base *Type) *typeRef {
+	queue := []*typeRef{ref}
+	for i := 0; i < len(queue) && i < 64; i++ {
+		t := p.resolve(queue[i])
+		if t == nil || t == base {
+			if t != nil {
+				return queue[i]
+			}
+			continue
+		}
+		for _, b := range t.bases {
+			queue = append(queue, substitute(b, t, queue[i]))
 		}
 	}
 	return nil

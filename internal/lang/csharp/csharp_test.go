@@ -239,6 +239,7 @@ namespace App
             foreach (var each in _circles) each.Draw();
             if (o is Square sq) sq.Draw();
             (o as Square)?.Hide();
+            if (c.Grow() is { } grown) grown.Move();
         }
         void Abstracts(Shape s) { s.Draw(); }
         void Indexed(Dictionary<string, Circle> map, Circle[] all) { _circles[0].Move(); map["a"].Move(); all[0].Move(); }
@@ -324,4 +325,37 @@ public class Modern
     void After() { }
 }`})
 	wantCalls(t, g, "App.Modern.A", "App.Modern.After")
+}
+
+// Items keep their type through inherited generics and LINQ chains, so methods
+// with the same name on other classes are not confused.
+func TestGenericsAndSequences(t *testing.T) {
+	g := analyze(t, map[string]string{"a.cs": `
+namespace App;
+public class Book { public string Label() => ""; }
+public class Disc { public string Label() => ""; }
+public abstract class Repo<T> { protected List<T> Items = new(); public T Find(int id) => Items.First(); public T Current { get; set; } }
+public class Books : Repo<Book> { public void Show() { base.Find(1).Label(); Items[0].Label(); } }
+public class Uses(Books books, List<Disc> discs, DbSet<Book> set, IOptions<Disc> options)
+{
+    void Inherited() { books.Find(1).Label(); }
+    void Property() { books.Current?.Label(); }
+    void Linq() { discs.Where(d => d.Label() != "").OrderBy(d => 1).Select(x => x.Label()).ToList(); }
+    void Each() { foreach (var b in set.AsNoTracking().Where(b => true)) b.Label(); }
+    async Task Async() { var one = await set.Include(b => b).FirstOrDefaultAsync(b => true).ConfigureAwait(false); one.Label(); }
+    void Options() { options.Value.Label(); }
+    void Unknown(Func<Disc, Book> f) { discs.Select(f).First().Label(); }
+}`})
+	for from, to := range map[string]string{
+		"App.Books.Show": "App.Book.Label", "App.Uses.Property": "App.Book.Label", "App.Uses.Linq": "App.Disc.Label",
+		"App.Uses.Each": "App.Book.Label", "App.Uses.Async": "App.Book.Label", "App.Uses.Options": "App.Disc.Label",
+	} {
+		if from == "App.Books.Show" {
+			wantCalls(t, g, from, to, "App.Repo.Find")
+			continue
+		}
+		wantCalls(t, g, from, to)
+	}
+	wantCalls(t, g, "App.Uses.Inherited", "App.Repo.Find", "App.Book.Label")
+	wantCalls(t, g, "App.Uses.Unknown")
 }

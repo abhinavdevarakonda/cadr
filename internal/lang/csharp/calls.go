@@ -110,8 +110,18 @@ func (p *Project) receiverType(receiver *sitter.Node, scope Scope, depth int) *t
 	if receiver == nil {
 		return nil
 	}
-	if text := scope.File.Text(receiver); text == "this" {
+	switch scope.File.Text(receiver) {
+	case "this":
 		return selfRef(scope)
+	case "base":
+		if scope.Type != nil {
+			for _, ref := range scope.Type.bases {
+				if t := p.resolve(ref); t != nil && !t.Interface {
+					return ref
+				}
+			}
+		}
+		return opaque
 	}
 	return p.typeOf(receiver, scope, depth+1)
 }
