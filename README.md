@@ -364,6 +364,7 @@ For the full 16-tool reference and agent prompts, see the [MCP Server Guide](doc
    are not traced; no exit events/durations.
 - **C# static graph**: property and accessor bodies are not graph functions. Calls inside LINQ query syntax (`from x in ...`), or on
    the parameter of a lambda stored in a delegate variable, may be missing; when a receiver's type is unknown, cadr leaves the call out rather than guess.
+   When several functions share one source line, their calls are credited to the first of them.
 - **Go Standalone Binaries:** `cadr run` instruments execution verbs (`go run`, `go test`). Standalone `go build` invocations are deliberately uninstrumented so production release binaries remain untouched.
 - **Error attribution:** only failures that `cadr` can see on stderr are recorded — uncaught panics/exceptions and panics recovered by `net/http`. An application that handles an error and keeps running leaves no crash record; the raw stderr tail is still kept in `.cadr/traces/runs/<id>.stderr.log`. Frames outside the project, or at module level, are not attributed to a function.
 - **Docker and Remote Containers:** When running target applications inside containers or remote environments, run with `--tcp` (or set `protocol: tcp` in config) instead of Unix Domain Sockets so the tracer can route events over network interfaces.
