@@ -29,7 +29,7 @@ func runAPICmd(path string, globalMode bool) {
 		} else {
 			scan, err := analyzer.Scan(path)
 			if err == nil {
-				endpoints = frameworks.DetectAll(scan.Files)
+				endpoints = detectEndpoints(path, scan.Files)
 			}
 		}
 
@@ -50,6 +50,12 @@ func runAPICmd(path string, globalMode bool) {
 		fmt.Printf("TUI Error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// detectEndpoints scans the source for routes, and completes the result with the
+// ones ASP.NET Core reported when the app last ran under `cadr run`.
+func detectEndpoints(root string, files []string) []frameworks.Endpoint {
+	return frameworks.AddAspNetRuntimeRoutes(frameworks.DetectAll(files), root, files)
 }
 
 func loadDynamicEndpoints(root string) ([]frameworks.Endpoint, error) {
@@ -309,7 +315,7 @@ func runLocalAPIList() {
 			os.Exit(1)
 		}
 
-		endpoints = frameworks.DetectAll(scan.Files)
+		endpoints = detectEndpoints(".", scan.Files)
 	}
 
 	if len(endpoints) == 0 {

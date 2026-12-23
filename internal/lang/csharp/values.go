@@ -206,6 +206,17 @@ func (p *Project) Argument(c *Call, m *Method, parameter string) *sitter.Node {
 	return arguments[index].NamedChild(int(arguments[index].NamedChildCount()) - 1)
 }
 
+// FunctionContaining returns the innermost function around a source line.
+func (p *Project) FunctionContaining(path string, line int) *Method {
+	var found *Method
+	for _, m := range p.Functions() {
+		if m.File.Path == path && m.StartLine <= line && line <= m.EndLine && (found == nil || m.StartLine > found.StartLine) {
+			found = m
+		}
+	}
+	return found
+}
+
 // EnclosingFunction returns the innermost function around a node.
 func (p *Project) EnclosingFunction(f *File, n *sitter.Node) *Method {
 	for ; n != nil; n = n.Parent() {

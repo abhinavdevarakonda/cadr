@@ -515,7 +515,7 @@ func loadEndpointsForTUI(root string) []frameworks.Endpoint {
 	if err != nil {
 		return nil
 	}
-	return frameworks.DetectAll(scan.Files)
+	return detectEndpoints(root, scan.Files)
 }
 
 // startServerLog truncates the shared server log the unified TUI's logs screen
