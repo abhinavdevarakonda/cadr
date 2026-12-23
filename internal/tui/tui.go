@@ -766,6 +766,14 @@ func (m *Model) applyTraceEvent(e tracer.Event) {
 		return
 	}
 
+	// .NET reports a position inside the handler. The graph knows which function that
+	// is, also for overloads and lambdas, which share a name or have none.
+	if e.Lang == "csharp" {
+		if id, ok := tracer.LookupContaining(m.staticFuncs(), e.File, e.Line); ok {
+			e.Name = id
+		}
+	}
+
 	// Enter (legacy v1 events normalize to enter). A function that runs again is no
 	// longer known to be broken; the tree red clears while old Flow rows keep theirs.
 	m.noteReentry(e.Name)
@@ -814,6 +822,10 @@ func (m *Model) applyTraceEvent(e tracer.Event) {
 	m.ctxStack[ctx] = append(stack, idx)
 
 	// Heatmap: enter events only, so counts and heat thresholds are unchanged.
+	if n, ok := m.graph.Nodes[e.Name]; ok && n.Type == graph.FunctionNode && strings.HasSuffix(e.File, n.Path) {
+		m.hitCounts[e.Name]++
+		return
+	}
 	for id, n := range m.graph.Nodes {
 		if n.Type == graph.FunctionNode && (n.Name == e.Name || strings.HasSuffix(e.Name, "."+n.Name)) && strings.HasSuffix(e.File, n.Path) {
 			m.hitCounts[id]++
