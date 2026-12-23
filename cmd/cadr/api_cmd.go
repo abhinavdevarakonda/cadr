@@ -78,7 +78,12 @@ func loadAPIConfig(root string) tui.APIConfig {
 		FastAPIURL:     "http://localhost:8081",
 		GinURL:         defaultGinURL,
 		NodeURL:        "http://localhost:3000",
+		AspNetURL:      "http://localhost:5000",
 		RequestTimeout: 10 * time.Second,
+	}
+
+	if url := frameworks.AspNetURL(root); url != "" {
+		cfg.AspNetURL = url
 	}
 
 	cfgPath := filepath.Join(root, ".cadr", "config.yaml")
@@ -117,6 +122,8 @@ func loadAPIConfig(root string) tui.APIConfig {
 			cfg.GinURL = val
 		case "node_api_url":
 			cfg.NodeURL = val
+		case "aspnet_api_url":
+			cfg.AspNetURL = val
 		case "api_timeout":
 			timeout, ok := parseAPITimeout(val)
 			if !ok {
@@ -132,6 +139,7 @@ func loadAPIConfig(root string) tui.APIConfig {
 		cfg.FastAPIURL = cfg.DefaultURL
 		cfg.GinURL = cfg.DefaultURL
 		cfg.NodeURL = cfg.DefaultURL
+		cfg.AspNetURL = cfg.DefaultURL
 	}
 
 	return cfg
@@ -309,9 +317,8 @@ func runLocalAPIList() {
 		return
 	}
 
-	apiConfig := loadAPIConfig(".")
 	fmt.Println("Local Codebase Endpoints:")
-	fmt.Printf("Base URL: %s\n", apiConfig.DefaultURL)
+	fmt.Printf("Base URL: %s\n", listBaseURL(loadAPIConfig("."), endpoints))
 	fmt.Println("--------------------------------------------------------------------------------")
 	fmt.Printf("%-8s %-40s %s\n", "METHOD", "PATH", "FILE:LINE")
 	fmt.Println("--------------------------------------------------------------------------------")
@@ -327,6 +334,17 @@ func runLocalAPIList() {
 		fmt.Printf("%-8s %-40s %s\n", ep.Method, path, fileLine)
 	}
 	fmt.Println("--------------------------------------------------------------------------------")
+}
+
+// listBaseURL is the URL shown above the endpoint list: the one of the framework
+// in use, or the general default when the project mixes several.
+func listBaseURL(cfg tui.APIConfig, endpoints []frameworks.Endpoint) string {
+	for _, ep := range endpoints {
+		if ep.Framework != endpoints[0].Framework {
+			return cfg.DefaultURL
+		}
+	}
+	return cfg.URLFor(endpoints[0].Framework)
 }
 
 func runGlobalAPIList() {

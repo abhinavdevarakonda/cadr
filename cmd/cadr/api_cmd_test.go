@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/abhinavdevarakonda/cadr/internal/frameworks"
 )
 
 func writeConfig(t *testing.T, body string) string {
@@ -73,6 +75,44 @@ func TestLoadAPIConfigNodeURL(t *testing.T) {
 	}
 	if cfg.FlaskURL != "http://localhost:5000" {
 		t.Errorf("other keys must keep their defaults, got flask %q", cfg.FlaskURL)
+	}
+}
+
+func TestLoadAPIConfigAspNetURL(t *testing.T) {
+	launch := func(root string) {
+		dir := filepath.Join(root, "Api", "Properties")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		body := `{"profiles":{"http":{"commandName":"Project","applicationUrl":"http://localhost:5107"}}}`
+		if err := os.WriteFile(filepath.Join(dir, "launchSettings.json"), []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for config, want := range map[string]string{
+		"":                                      "http://localhost:5107",
+		"aspnet_api_url: http://localhost:6000": "http://localhost:6000",
+		"api_url: http://localhost:9999":        "http://localhost:9999",
+	} {
+		root := writeConfig(t, config)
+		launch(root)
+		if got := loadAPIConfig(root).AspNetURL; got != want {
+			t.Errorf("config %q: AspNetURL = %q, want %q", config, got, want)
+		}
+	}
+	if got := loadAPIConfig(t.TempDir()).AspNetURL; got != "http://localhost:5000" {
+		t.Errorf("default AspNetURL = %q", got)
+	}
+}
+
+func TestListBaseURL(t *testing.T) {
+	cfg := loadAPIConfig(t.TempDir())
+	gin, node := frameworks.Endpoint{Framework: "gin"}, frameworks.Endpoint{Framework: "node"}
+	if got := listBaseURL(cfg, []frameworks.Endpoint{node, node}); got != cfg.NodeURL {
+		t.Errorf("one framework: %q", got)
+	}
+	if got := listBaseURL(cfg, []frameworks.Endpoint{gin, node}); got != cfg.DefaultURL {
+		t.Errorf("mixed frameworks: %q", got)
 	}
 }
 

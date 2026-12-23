@@ -91,6 +91,9 @@ func substitutePathParams(path string, params []frameworks.PathParam, values []s
 			val = strings.TrimSpace(values[i])
 		}
 		if val == "" {
+			if p.Optional {
+				res = dropPathParam(res, p)
+			}
 			continue
 		}
 		placeholder := "[" + p.Name + "]"
@@ -105,11 +108,28 @@ func substitutePathParams(path string, params []frameworks.PathParam, values []s
 		rawPlaceholder := fmt.Sprintf("<%s:%s>", p.Type, p.Name)
 		res = strings.ReplaceAll(res, rawPlaceholder, val)
 		res = strings.ReplaceAll(res, fmt.Sprintf("<%s>", p.Name), val)
-		res = strings.ReplaceAll(res, ":"+p.Name, val)
-		res = strings.ReplaceAll(res, "*"+p.Name, val)
+		// `:name` and `*name`, but not the end of another `<type:name>` token.
+		bare := regexp.MustCompile(`[:*]` + regexp.QuoteMeta(p.Name) + `\b([^>]|$)`)
+		res = bare.ReplaceAllStringFunc(res, func(m string) string {
+			return val + bare.FindStringSubmatch(m)[1]
+		})
 		res = strings.ReplaceAll(res, "{"+p.Name+"}", val)
 	}
 	return res
+}
+
+// dropPathParam removes an optional parameter that was left blank, together with
+// the separator in front of it: `/books/<page>` becomes `/books`.
+func dropPathParam(path string, p frameworks.PathParam) string {
+	for _, token := range []string{fmt.Sprintf("<%s:%s>", p.Type, p.Name), "<" + p.Name + ">"} {
+		for _, separator := range []string{"/", ".", ""} {
+			path = strings.ReplaceAll(path, separator+token, "")
+		}
+	}
+	if path == "" {
+		return "/"
+	}
+	return path
 }
 
 // BodyKind is the request body encoding the user picked for an endpoint.
@@ -366,6 +386,7 @@ type APIConfig struct {
 	FastAPIURL string
 	GinURL     string
 	NodeURL    string
+	AspNetURL  string
 
 	// RequestTimeout caps a single API call. Zero means the built-in default
 	// (10s), so models constructed in tests keep working.
@@ -499,6 +520,9 @@ func (m *APIModel) initForm() {
 			ti.Placeholder = "unresolved in source — e.g. /api/v1"
 		} else {
 			ti.Placeholder = fmt.Sprintf("type: %s", p.Type)
+			if p.Optional {
+				ti.Placeholder += " (optional)"
+			}
 		}
 		ti.Prompt = fmt.Sprintf("  %s: ", p.Name)
 		if hasSaved && i < len(saved.PathParams) {
@@ -721,20 +745,29 @@ func (m *APIModel) methodSupportsBody() bool {
 }
 
 func (m *APIModel) resolveTargetURL(ep frameworks.Endpoint) string {
-	switch ep.Framework {
+	return m.apiConfig.URLFor(ep.Framework)
+}
+
+// URLFor returns the base URL requests to a framework's endpoints are sent to.
+func (c APIConfig) URLFor(framework string) string {
+	switch framework {
 	case "flask":
-		return m.apiConfig.FlaskURL
+		return c.FlaskURL
 	case "fastapi":
-		return m.apiConfig.FastAPIURL
+		return c.FastAPIURL
 	case "gin":
-		return m.apiConfig.GinURL
+		return c.GinURL
 	case "node":
-		if m.apiConfig.NodeURL != "" {
-			return m.apiConfig.NodeURL
+		if c.NodeURL != "" {
+			return c.NodeURL
 		}
 		return "http://localhost:3000"
+	case "aspnet":
+		if c.AspNetURL != "" {
+			return c.AspNetURL
+		}
 	}
-	return m.apiConfig.DefaultURL
+	return c.DefaultURL
 }
 
 func (m *APIModel) getCurrentEndpoint() frameworks.Endpoint {
