@@ -48,10 +48,10 @@ cadr combines three systems into one terminal workspace:
 
 1. **Static Analysis Engine (Tree-sitter):** Parses your codebase into an in-memory directed graph of files, directories, functions, and endpoints. Resolves callers and callees without having to compile.
 2. **Dynamic Tracing Engine:** Injects zero-dependency runtime probes into the codebase, capturing function entries and exits along with their durations over local IPC (UDS) sockets.
-    *(Python/Go: entries, exits, durations; JavaScript: entries only)*
+    *(Python/Go: entries, exits, durations; JavaScript: entries only; .NET: one entry and exit per request)*
 3. **Interactive TUI:** A dual-pane terminal interface that maps live runtime events onto the static codebase tree, rendering traffic heatmaps, chronological function calls, and dependency trees.
 
-Failures are surfaced in place: a crash (panic, uncaught Python exception, or a panic recovered by `net/http`) is captured from the run's stderr, attributed to the function that owns the failing source line, and marked with a red `✗` in both panes — the row that failed and the function that is currently broken. The `cadr trace` subcommands report the same errors (`cadr trace summary`, `trace verify`) and the MCP trace tools include an `errors:` section and a `structuredContent` envelope.
+Failures are surfaced in place: a crash (panic, uncaught Python or .NET exception, a panic recovered by `net/http`, or a failed ASP.NET Core request) is captured from the run's stderr, attributed to the function that owns the failing source line, and marked with a red `✗` in both panes — the row that failed and the function that is currently broken. The `cadr trace` subcommands report the same errors (`cadr trace summary`, `trace verify`) and the MCP trace tools include an `errors:` section and a `structuredContent` envelope.
 
 ---
 
@@ -109,6 +109,8 @@ cadr run "python app.py"
 cadr run "go run ."
 # or
 cadr run "node server.js"
+# or
+cadr run "dotnet run --project src/Api"
 ```
 cadr injects runtime environment hooks, executes the target command, and streams function call events directly to the active TUI.
 
@@ -253,8 +255,8 @@ Core controls:
   - Frameworks: Express, Fastify, and Koa-router routes — verbs, `app.all`, `app.use`/`fastify.register` prefixes, array paths, and const/concat paths. NestJS is not yet supported.
 - **C# / .NET**
   - Static Graph: Methods, constructors, local functions, top-level `Program.cs` code, and minimal-API lambdas. Calls on an interface lead to its implementation, using dependency-injection registrations and base lists.
-  - Dynamic Tracing: Not yet supported.
-  - Frameworks: ASP.NET Core controllers with attribute routing, and minimal APIs including `MapGroup`.
+  - Dynamic Tracing: Requests to ASP.NET Core apps on .NET 8 or newer, with the endpoint's handler, route values, duration, and failures. Functions called inside a request are not traced yet. Start the app with `dotnet run` or `dotnet App.dll`; the first run takes a few seconds longer, because cadr compiles its hook with your .NET SDK into `~/.cadr/hooks`.
+  - Frameworks: ASP.NET Core controllers with attribute routing, and minimal APIs including `MapGroup`. Conventional routes appear after a `cadr run`.
 - **C**
   - Static Graph: Functions, declarations, and call references (`.c` and `.h`; C++ files are not scanned).
   - Dynamic Tracing: In roadmap (`-finstrument-functions`).
@@ -365,8 +367,10 @@ For the full 16-tool reference and agent prompts, see the [MCP Server Guide](doc
 - **C# static graph**: property and accessor bodies are not graph functions. Calls inside LINQ query syntax (`from x in ...`), or on
    the parameter of a lambda stored in a delegate variable, may be missing; when a receiver's type is unknown, cadr leaves the call out rather than guess.
    When several functions share one source line, their calls are credited to the first of them.
+- **.NET tracing**: a request lasts from the moment its route is matched until the response is complete, so it includes filters and middleware
+   after routing. `dotnet watch` runs untraced (it needs the startup hook for itself), and so do `dotnet test` and Native AOT apps. Only route values are recorded, never query strings, headers, or bodies.
 - **Go Standalone Binaries:** `cadr run` instruments execution verbs (`go run`, `go test`). Standalone `go build` invocations are deliberately uninstrumented so production release binaries remain untouched.
-- **Error attribution:** only failures that `cadr` can see on stderr are recorded — uncaught panics/exceptions and panics recovered by `net/http`. An application that handles an error and keeps running leaves no crash record; the raw stderr tail is still kept in `.cadr/traces/runs/<id>.stderr.log`. Frames outside the project, or at module level, are not attributed to a function.
+- **Error attribution:** only failures that `cadr` can see on stderr are recorded — uncaught panics/exceptions, panics recovered by `net/http`, and exceptions behind a failed (5xx) ASP.NET Core request. Any other application that handles an error and keeps running leaves no crash record; the raw stderr tail is still kept in `.cadr/traces/runs/<id>.stderr.log`. Frames outside the project, or at module level, are not attributed to a function.
 - **Docker and Remote Containers:** When running target applications inside containers or remote environments, run with `--tcp` (or set `protocol: tcp` in config) instead of Unix Domain Sockets so the tracer can route events over network interfaces.
 
 ---

@@ -44,7 +44,8 @@ cadr currently supports automatic route and parameter detection for:
   - Minimal APIs: `MapGet`/`MapPost`/`MapPut`/`MapDelete`/`MapPatch`/`MapMethods`/`Map`, nested `MapGroup` prefixes, and groups passed to a method in another file (`app.MapGroup("/books").MapBooks()`).
   - Route templates may use constants from any file, `+`, interpolated strings, and `nameof`.
   - Path parameters keep their type (`{id:int}` is `<int:id>`). Optional ones (`{page?}`, `{page=1}`) are marked in the form; leaving one blank drops its segment from the URL.
-  - **Not supported yet:** .NET Framework / Web API 2, Razor Pages, conventional routes (`MapControllerRoute`), FastEndpoints, and Carter.
+  - Conventional routes (`MapControllerRoute`) and routes built at run time are added after the app has run once under `cadr run` or `cadr rec`: ASP.NET Core's own route list is saved in `.cadr/cache/aspnet_routes.<App>.json`. Routes found in the source take precedence, and a saved route is ignored once its source file changes.
+  - **Not supported yet:** .NET Framework / Web API 2, Razor Pages, FastEndpoints, and Carter.
 
 ---
 
