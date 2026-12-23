@@ -282,6 +282,24 @@ namespace Other { public class File { public static void Shred() { } } }`})
 	wantCalls(t, g, "App.Hidden.Go")
 }
 
+func TestExtensionOnFrameworkValue(t *testing.T) {
+	g := analyze(t, map[string]string{
+		"Program.cs": `
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddLogging().AddShop();
+builder.Services.Add(1);
+`,
+		"Shop.cs": `
+public static class ShopSetup
+{
+    public static IServiceCollection AddShop(this IServiceCollection services) => services;
+    public static void Add(this Basket b, int item) { }
+}
+public class Basket { }`,
+	})
+	wantCalls(t, g, "Program.Main", "ShopSetup.AddShop")
+}
+
 func TestPartialAndSameNamedTypes(t *testing.T) {
 	g := analyze(t, map[string]string{
 		"One/A.cs": `namespace App; public partial class Job { public void Start() { Work(); } }`,

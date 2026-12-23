@@ -345,6 +345,8 @@ func (p *Project) extension(name string, receiver *typeRef, args []*sitter.Node)
 		switch {
 		case target != nil && p.assignable(t, target),
 			target == nil && this.simple() == receiver.simple(),
+			// `builder.Services.AddShop()`: some framework type, not known which.
+			target == nil && receiver == opaque && !commonNames[name],
 			target == nil && isBroad(this, m):
 			return []*Method{m}
 		}

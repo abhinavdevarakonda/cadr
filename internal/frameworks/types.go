@@ -9,6 +9,10 @@ import (
 type PathParam struct {
 	Name string `json:"name"` // e.g. user_id
 	Type string `json:"type"` // e.g. int, string
+
+	// Optional marks a parameter the URL is valid without; its segment is
+	// dropped when no value is given.
+	Optional bool `json:"optional,omitempty"`
 }
 
 type Endpoint struct {

@@ -12,9 +12,17 @@ type local struct {
 	start, end uint32
 	pos        uint32
 	typ        *typeRef
-	init       *sitter.Node // `var x = init`
+	init       *sitter.Node // `x = init`
 	element    bool         // `foreach (var x in init)`
 	scope      Scope
+}
+
+// value is the expression a plain `x = init` declaration assigns.
+func (l *local) value() *sitter.Node {
+	if l.element {
+		return nil
+	}
+	return l.init
 }
 
 // lookup returns the innermost variable called name that is visible at pos.
@@ -82,10 +90,7 @@ func (f *File) collectLocals(node *sitter.Node, scope Scope, function, block *si
 	case "variable_declaration":
 		typ := newTypeRef(node.ChildByFieldName("type"), scope)
 		for _, v := range childrenOfType(node, "variable_declarator") {
-			l := local{typ: typ}
-			if typ == nil {
-				l.init = initializer(v)
-			}
+			l := local{typ: typ, init: initializer(v)}
 			add(v.ChildByFieldName("name"), block, l)
 		}
 	case "declaration_pattern", "declaration_expression", "recursive_pattern", "catch_declaration":
