@@ -251,6 +251,10 @@ Core controls:
   - Static Graph: Function declarations, arrow functions, class methods (`.ts`/`.tsx` parsed with the TypeScript grammars).
   - Dynamic Tracing: entry-only call events via NODE_OPTIONS (regex source instrumentation; no durations/call tree yet).
   - Frameworks: Express, Fastify, and Koa-router routes — verbs, `app.all`, `app.use`/`fastify.register` prefixes, array paths, and const/concat paths. NestJS is not yet supported.
+- **C# / .NET**
+  - Static Graph: Methods, constructors, local functions, top-level `Program.cs` code, and minimal-API lambdas. Calls on an interface lead to its implementation, using dependency-injection registrations and base lists.
+  - Dynamic Tracing: Not yet supported.
+  - Frameworks: ASP.NET Core controllers with attribute routing, and minimal APIs including `MapGroup`.
 - **C**
   - Static Graph: Functions, declarations, and call references (`.c` and `.h`; C++ files are not scanned).
   - Dynamic Tracing: In roadmap (`-finstrument-functions`).
@@ -273,7 +277,8 @@ flask_api_url:   http://localhost:5000
 fastapi_api_url: http://localhost:8081
 gin_api_url:     http://localhost:8080   # follows the PORT env var when unset
 node_api_url:    http://localhost:3000
-api_url:                                  # when set, overrides all four above
+aspnet_api_url:  http://localhost:5000   # read from launchSettings.json when unset
+api_url:                                  # when set, overrides all five above
 api_timeout:     10s                      # also accepts 30 or 30000ms
 ```
 
@@ -284,7 +289,7 @@ api_timeout:     10s                      # also accepts 30 or 30000ms
 | `protocol` | tracer transport | `uds`; Windows uses `tcp` |
 | `port` / `tcp_port` | tracer transport (`tcp`) | `9876` |
 | `socket` / `uds_path` | tracer transport (`uds`) | auto-resolved |
-| `flask_api_url` / `fastapi_api_url` / `gin_api_url` / `node_api_url` | `cadr api` base URLs | `5000` / `8081` / `8080` / `3000` |
+| `flask_api_url` / `fastapi_api_url` / `gin_api_url` / `node_api_url` / `aspnet_api_url` | `cadr api` base URLs | `5000` / `8081` / `8080` / `3000` / `launchSettings.json`, then `5000` |
 | `api_url` | `cadr api` base URL | none; overrides all framework URLs |
 | `api_timeout` | `cadr api` requests | `10s` |
 
@@ -311,12 +316,12 @@ cadr api
 ```
 
 Key features:
-- **Automatic Route Discovery:** Statically scans Gin, FastAPI, Flask, and JavaScript/TypeScript backends (Express, Fastify, Koa-router) without running the server.
+- **Automatic Route Discovery:** Statically scans Gin, FastAPI, Flask, ASP.NET Core, and JavaScript/TypeScript backends (Express, Fastify, Koa-router) without running the server.
 - **Path and Query Parameter Handling:** Automatically substitutes path parameters (`:id`, `{user_id}`, `<int:id>`) from inputs.
 - **Cross-File Path Constants:** Route paths built from imported constants (`require`/`import`, Go package constants, Python `from x import Y`, `os.getenv` defaults, template/f-strings) resolve to the real prefix; anything still unresolved becomes a `[NAME]` field you fill in once.
 - **Request Body Modes:** `b` cycles JSON → form-urlencoded → multipart file upload → raw, so upload and form endpoints work without leaving the TUI.
 - **Persistent Input Caching:** Headers, parameters, body mode, and request body payloads are saved per-endpoint in `.cadr/cache/api_cache.json`.
-- **Base URLs and Timeout:** Read from `.cadr/config.yaml` (falling back to `cadr.yaml`) — see [Configuration](#configuration). The gin default follows the `PORT` env var.
+- **Base URLs and Timeout:** Read from `.cadr/config.yaml` (falling back to `cadr.yaml`) — see [Configuration](#configuration). The gin default follows the `PORT` env var, the ASP.NET Core one `launchSettings.json`.
 - **Side-by-Side Call Graph:** Inspect the exact backend function call tree alongside the raw HTTP response.
 - **Send and Copy:** `Ctrl+s` sends the request. `y` copies the response payload to your system clipboard. `Ctrl+e` opens the body field in your `$EDITOR`.
 - **Global (External) Endpoints:** Register URLs outside your project with `cadr api add <METHOD> <URL> --name <NAME>`; list with `cadr api list`, delete with `cadr api delete <NAME>`. They show up in their own section in the TUI: `[` jumps to the codebase list, `]` to the global list.
@@ -357,6 +362,8 @@ For the full 16-tool reference and agent prompts, see the [MCP Server Guide](doc
 
 - **JavaScript coverage**: regex-based CJS instrumentation; ESM, eval/new Function, and expression-body arrows
    are not traced; no exit events/durations.
+- **C# static graph**: property and accessor bodies are not graph functions. Calls inside LINQ query syntax (`from x in ...`), or on
+   the parameter of a lambda stored in a delegate variable, may be missing; when a receiver's type is unknown, cadr leaves the call out rather than guess.
 - **Go Standalone Binaries:** `cadr run` instruments execution verbs (`go run`, `go test`). Standalone `go build` invocations are deliberately uninstrumented so production release binaries remain untouched.
 - **Error attribution:** only failures that `cadr` can see on stderr are recorded — uncaught panics/exceptions and panics recovered by `net/http`. An application that handles an error and keeps running leaves no crash record; the raw stderr tail is still kept in `.cadr/traces/runs/<id>.stderr.log`. Frames outside the project, or at module level, are not attributed to a function.
 - **Docker and Remote Containers:** When running target applications inside containers or remote environments, run with `--tcp` (or set `protocol: tcp` in config) instead of Unix Domain Sockets so the tracer can route events over network interfaces.
