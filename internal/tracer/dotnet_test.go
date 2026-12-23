@@ -38,7 +38,7 @@ func TestTargetFramework(t *testing.T) {
 		{"Api", []string{"run"}, "net10.0"},
 		{"", []string{"run", "--project", "Api"}, "net10.0"},
 		{"", []string{"run", "--project=Api/Api.csproj", "-c", "Release"}, "net10.0"},
-		{"", []string{"watch", "--project", "Api", "run"}, "net10.0"},
+		{"", []string{"watch", "--project", "Api", "run"}, ""},
 		{"", []string{"--project", "Api", "run"}, "net10.0"},
 		{"Win", []string{"run"}, "net9.0"},
 		{"Api", []string{"run", "-f", "net8.0"}, "net8.0"},

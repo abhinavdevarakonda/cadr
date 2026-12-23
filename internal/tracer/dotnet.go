@@ -181,8 +181,14 @@ func findFramework(parts []string, dir string) (string, error) {
 			}
 		}
 	}
-	if command != "run" && command != "watch" {
-		return "", errors.New("only `dotnet run`, `dotnet watch` and `dotnet <app>.dll` can be traced")
+	switch command {
+	case "run":
+	case "watch":
+		// It replaces DOTNET_STARTUP_HOOKS with its own, and overriding that would
+		// break hot reload.
+		return "", errors.New("`dotnet watch` leaves no room for the hook, use `dotnet run` instead")
+	default:
+		return "", errors.New("only `dotnet run` and `dotnet <app>.dll` can be traced")
 	}
 	if framework != "" {
 		return framework, nil
