@@ -282,6 +282,10 @@ func findCallee(f types.Fact, symbolsByName map[string][]types.Symbol) string {
 	var candidates []types.Symbol
 
 	for _, sym := range symbolsByName[f.CalleeName] {
+		// An extractor that resolved the call itself passes the exact ID.
+		if sym.ID == f.CalleeQualifier {
+			return sym.ID
+		}
 		if f.CalleeQualifier != "" && strings.Contains(sym.ID, f.CalleeQualifier) {
 			candidates = append(candidates, sym)
 		}

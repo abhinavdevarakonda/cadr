@@ -236,7 +236,7 @@ func NewModel(g *graph.Graph, projectRoot string) Model {
 		}
 		if n.Type == graph.FileNode {
 			switch ext := filepath.Ext(n.Name); ext {
-			case ".go", ".py", ".js", ".ts", ".rb", ".rs", ".java":
+			case ".go", ".py", ".js", ".ts", ".rb", ".rs", ".java", ".cs":
 				langSet[strings.TrimPrefix(ext, ".")] = true
 			}
 		}
