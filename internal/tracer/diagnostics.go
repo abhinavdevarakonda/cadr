@@ -14,7 +14,7 @@ import (
 const (
 	ErrPanic     = "panic"     // Go panic
 	ErrFatal     = "fatal"     // Go fatal error (unrecoverable runtime fault)
-	ErrException = "exception" // Python uncaught exception
+	ErrException = "exception" // Python or .NET exception
 )
 
 // DefaultDiagLines is how many stderr lines are retained per run.
@@ -48,6 +48,10 @@ var (
 	// net/http recovers a panicking handler and logs `http: panic serving
 	// <addr>: <message>`; the process keeps running, so this is the only signal.
 	reGoHTTPPanic = regexp.MustCompile(`^http: panic serving \S+: (.*)$`)
+	// .NET crashes, and failed requests reported by cadr's ASP.NET Core hook in the
+	// same format. Only frames with a source position are of interest.
+	reNetHeader = regexp.MustCompile(`^(?:Unhandled|Request) exception\. (\S+: .*|\S+)$`)
+	reNetFrame  = regexp.MustCompile(`^\s*at ([^(\[]+)(?:\[.*\])?\(.*\) in (.+):line (\d+)$`)
 	// The standard logger prefixes that line with a timestamp.
 	reLogPrefix = regexp.MustCompile(`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?\s+`)
 )
@@ -60,6 +64,7 @@ func ParseStderr(lines []string) []TraceError {
 	var out []TraceError
 	var cur *TraceError
 	lastFn := ""
+	netBlock := false
 	goBlock := 0 // 0: no header yet, 1: inside the panic's block, 2: finished
 
 	add := func(kind, msg string) *TraceError {
@@ -79,6 +84,32 @@ func ParseStderr(lines []string) []TraceError {
 			continue
 		}
 		bare := strings.TrimSpace(reLogPrefix.ReplaceAllString(trimmed, ""))
+
+		if m := reNetHeader.FindStringSubmatch(trimmed); m != nil {
+			cur = add(ErrException, m[1])
+			lastFn, goBlock, netBlock = "", 0, true
+			continue
+		}
+		if netBlock {
+			if cur != nil {
+				if m := reNetFrame.FindStringSubmatch(line); m != nil && !strings.HasPrefix(m[2], "/_/") { // "/_/": a library
+					ln, _ := strconv.Atoi(m[3])
+					// Innermost first, the reverse of a Python traceback. A lambda's
+					// generated name is left to Localize, which knows the source ranges.
+					frame := Frame{Fn: m[1], File: m[2], Line: ln}
+					if strings.Contains(frame.Fn, "<") {
+						frame.Fn = ""
+					}
+					cur.Frames = append([]Frame{frame}, cur.Frames...)
+					continue
+				}
+			}
+			// "at" without a position, "--->" and "--- End of ..." continue the block.
+			if strings.HasPrefix(trimmed, "at ") || strings.HasPrefix(trimmed, "---") {
+				continue
+			}
+			cur, netBlock = nil, false
+		}
 
 		if m := reGoHTTPPanic.FindStringSubmatch(bare); m != nil {
 			cur = add(ErrPanic, "panic: "+m[1])
@@ -208,7 +239,8 @@ func isStdlibFrame(f Frame) bool {
 func LooksLikeCrash(line string) bool {
 	trimmed := strings.TrimSpace(line)
 	bare := strings.TrimSpace(reLogPrefix.ReplaceAllString(trimmed, ""))
-	return reGoPanic.MatchString(bare) || reGoHTTPPanic.MatchString(bare) || rePyHeader.MatchString(bare)
+	return reGoPanic.MatchString(bare) || reGoHTTPPanic.MatchString(bare) || rePyHeader.MatchString(bare) ||
+		reNetHeader.MatchString(trimmed)
 }
 
 // Localize resolves each error's failing frame to a function, so CLI, TUI and MCP can
