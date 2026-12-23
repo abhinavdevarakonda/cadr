@@ -140,6 +140,7 @@ func Scan(root string) (*ScanResult, error) {
 				name == ".next" || name == ".nuxt" || name == ".svelte-kit" || name == ".docusaurus" || name == ".vuepress" ||
 				name == ".cache" || name == "tmp" || name == "temp" || name == ".temp" ||
 				name == "coverage" || name == ".nyc_output" ||
+				name == ".svn" || name == ".hg" || name == ".vs" ||
 				name == ".idea" || name == ".vscode" || name == ".settings" || name == ".project" {
 				return filepath.SkipDir
 			}
