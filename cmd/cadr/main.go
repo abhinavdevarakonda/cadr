@@ -20,6 +20,7 @@ import (
 	"github.com/abhinavdevarakonda/cadr/internal/frameworks"
 	"github.com/abhinavdevarakonda/cadr/internal/graph"
 	_ "github.com/abhinavdevarakonda/cadr/internal/lang/c"
+	_ "github.com/abhinavdevarakonda/cadr/internal/lang/csharp"
 	_ "github.com/abhinavdevarakonda/cadr/internal/lang/golang"
 	_ "github.com/abhinavdevarakonda/cadr/internal/lang/javascript"
 	_ "github.com/abhinavdevarakonda/cadr/internal/lang/python"
@@ -514,7 +515,7 @@ func loadEndpointsForTUI(root string) []frameworks.Endpoint {
 	if err != nil {
 		return nil
 	}
-	return frameworks.DetectAll(scan.Files)
+	return detectEndpoints(root, scan.Files)
 }
 
 // startServerLog truncates the shared server log the unified TUI's logs screen

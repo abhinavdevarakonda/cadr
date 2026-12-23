@@ -333,6 +333,38 @@ func TestSubstitutePathParamsKeepsNonPlaceholders(t *testing.T) {
 	}
 }
 
+func TestSubstituteOptionalPathParams(t *testing.T) {
+	optional := func(name, typ string) frameworks.PathParam {
+		return frameworks.PathParam{Name: name, Type: typ, Optional: true}
+	}
+	for _, tc := range []struct {
+		path   string
+		params []frameworks.PathParam
+		values []string
+		want   string
+	}{
+		{"/books/<int:page>", []frameworks.PathParam{optional("page", "int")}, []string{""}, "/books"},
+		{"/books/<int:page>", []frameworks.PathParam{optional("page", "int")}, []string{"3"}, "/books/3"},
+		{"/<page>", []frameworks.PathParam{optional("page", "string")}, nil, "/"},
+		{"/f/<name>.<ext>", []frameworks.PathParam{{Name: "name", Type: "string"}, optional("ext", "string")}, []string{"a", ""}, "/f/a"},
+	} {
+		if got := substitutePathParams(tc.path, tc.params, tc.values); got != tc.want {
+			t.Errorf("%s with %v = %q, want %q", tc.path, tc.values, got, tc.want)
+		}
+	}
+}
+
+// One parameter's name can be the start of another's.
+func TestSubstitutePathParamsWithSharedPrefix(t *testing.T) {
+	params := []frameworks.PathParam{{Name: "id", Type: "int"}, {Name: "idx", Type: "guid"}}
+	if got := substitutePathParams("/a/<int:id>/<guid:idx>", params, []string{"1", ""}); got != "/a/1/<guid:idx>" {
+		t.Errorf("typed: %q", got)
+	}
+	if got := substitutePathParams("/a/:id/:idx", params, []string{"1", "2"}); got != "/a/1/2" {
+		t.Errorf("colon: %q", got)
+	}
+}
+
 func TestResolveTargetURLNode(t *testing.T) {
 	model := APIModel{apiConfig: APIConfig{
 		DefaultURL: "http://localhost:5000",
