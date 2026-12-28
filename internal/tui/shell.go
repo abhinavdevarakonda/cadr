@@ -15,6 +15,7 @@ import (
 	"github.com/abhinavdevarakonda/cadr/internal/tracer"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // Shell screens. The unified TUI hosts the existing main TUI, the API explorer
@@ -41,6 +42,9 @@ func logTickCmd() tea.Cmd {
 
 const maxLogLines = 10000
 
+// logScrollCols is the horizontal step for one key press or wheel notch.
+const logScrollCols = 4
+
 // logView is the deliberately plain screen 3: a top bar naming the project
 // and the command that produced the log, a title rule over raw log text, and
 // the same status rule/line chrome as the other screens.
@@ -51,6 +55,7 @@ type logView struct {
 	runCmd     string // "cadr run ..." header line of the current log
 	follow     bool   // pinned to the bottom (default)
 	scrollFrom int    // rows up from the bottom when not following
+	scrollX    int    // columns hidden on the left
 	missing    bool   // log file does not exist (no `cadr run` yet)
 }
 
@@ -83,6 +88,9 @@ func (l *logView) tail() {
 		l.offset = 0
 		l.lines = nil
 		l.runCmd = ""
+		l.follow = true
+		l.scrollFrom = 0
+		l.scrollX = 0
 	}
 	if _, err := f.Seek(l.offset, io.SeekStart); err != nil {
 		return
@@ -140,6 +148,47 @@ func (l *logView) scroll(key string, rows int) bool {
 	return true
 }
 
+// scrollH handles the log view's horizontal keys; reports whether the key was
+// consumed. Horizontal scrolling never changes the vertical follow state.
+func (l *logView) scrollH(key string, width int) bool {
+	switch key {
+	case "h", "left":
+		l.scrollX -= logScrollCols
+	case "l", "right":
+		l.scrollX += logScrollCols
+	default:
+		return false
+	}
+	l.clampScrollX(width)
+	return true
+}
+
+// scrollXBy scrolls horizontally by delta columns (used by the mouse wheel).
+func (l *logView) scrollXBy(delta, width int) {
+	l.scrollX += delta
+	l.clampScrollX(width)
+}
+
+// clampScrollX keeps the horizontal offset within the widest line at the
+// current content width, so `→N` can never run past the end of the log.
+func (l *logView) clampScrollX(width int) {
+	if l.scrollX < 0 {
+		l.scrollX = 0
+	}
+	maxX := 0
+	for _, line := range l.lines {
+		if w := ansi.StringWidth(line); w > maxX {
+			maxX = w
+		}
+	}
+	if max := maxX - width; l.scrollX > max {
+		l.scrollX = max
+	}
+	if l.scrollX < 0 {
+		l.scrollX = 0
+	}
+}
+
 func (l *logView) clampScroll(rows int) {
 	if rows < 1 {
 		rows = 1
@@ -164,6 +213,9 @@ func (m ShellModel) updateLogs(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.logs.scroll(key, m.logs.visibleRows(m.main.height)) {
 			return m, nil
 		}
+		if m.logs.scrollH(key, panelContentWidth(m.main.width)) {
+			return m, nil
+		}
 	case logTickMsg:
 		m.logs.tail()
 		return m, logTickCmd()
@@ -174,13 +226,13 @@ func (m ShellModel) updateLogs(msg tea.Msg) (tea.Model, tea.Cmd) {
 // bodyLines renders the visible slice of the log into the panel interior,
 // clipped (never wrapped) to the width available.
 func (l logView) bodyLines(width, rows int) []string {
-	clip := lipgloss.NewStyle().MaxWidth(width)
 	var body []string
 	if l.missing {
 		body = append(body, faintStyle.Render("no server logs yet — start your app with: cadr run <command>"))
 		return body
 	}
 	l.clampScroll(rows)
+	l.clampScrollX(width)
 	total := len(l.lines)
 	start := total - rows
 	if !l.follow {
@@ -193,9 +245,21 @@ func (l logView) bodyLines(width, rows int) []string {
 		body = append(body, l.lines[i])
 	}
 	for i, line := range body {
-		body[i] = clip.Render(line)
+		body[i] = cutColumns(line, l.scrollX, width)
 	}
 	return body
+}
+
+// cutColumns takes the [offset, offset+width) cell window of a line without
+// breaking ANSI escape sequences or wide glyphs.
+func cutColumns(line string, offset, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return ansi.Cut(line, offset, offset+width)
 }
 
 // view is the logs page in the same panel grammar as the workspace: identity
@@ -208,7 +272,10 @@ func (l logView) view(name string, live *bool, width, height int) string {
 		[]string{identityLine(info, panelContentWidth(width))}, width, identityRows)
 
 	rows := l.visibleRows(height)
-	logs := panel("[3]-Logs", true, l.bodyLines(panelContentWidth(width), rows), width, rows+2)
+	contentW := panelContentWidth(width)
+	l.clampScroll(rows)
+	l.clampScrollX(contentW)
+	logs := panel("[3]-Logs", true, l.bodyLines(contentW, rows), width, rows+2)
 
 	var state string
 	if l.follow {
@@ -217,7 +284,11 @@ func (l logView) view(name string, live *bool, width, height int) string {
 		state = lipgloss.NewStyle().Foreground(lipgloss.Color("208")).Bold(true).
 			Render(fmt.Sprintf("SCROLLED ↑%d", l.scrollFrom))
 	}
-	keys := faintStyle.Render(clipHelp("j/k scroll | G tail | "+digitHints(), width-2))
+	if l.scrollX > 0 {
+		state += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("208")).Bold(true).
+			Render(fmt.Sprintf("→%d", l.scrollX))
+	}
+	keys := faintStyle.Render(clipHelp("j/k scroll | h/l sideways | G tail | "+digitHints(), width-2))
 
 	return lipgloss.JoinVertical(lipgloss.Top,
 		identity,
@@ -290,6 +361,8 @@ func (m ShellModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.syncAPITiles(m.layout())
 
 	switch msg := msg.(type) {
+	case tea.MouseMsg:
+		return m.handleMouse(msg), nil
 	case tea.KeyMsg:
 		// The digits focus a section of the workspace page (1 structure,
 		// 2 endpoints) or open the logs page (3) — but never while a text
@@ -399,7 +472,7 @@ type shellLayout struct {
 func (m ShellModel) layout() shellLayout {
 	w, h := m.main.width, m.main.height
 	lay := shellLayout{workbenchRects: workbench(w, h, true), Width: w, Height: h}
-	lay.Logs = tile{W: w, H: h - identityRows - 1}
+	lay.Logs = tile{X: 0, Y: identityRows, W: w, H: h - identityRows - 1}
 	if lay.Logs.H < 3 {
 		lay.Logs.H = 3
 	}
@@ -414,6 +487,7 @@ func (m *ShellModel) syncAPITiles(lay shellLayout) {
 	if lay.twoTiles() {
 		left = lay.Left2
 	}
+	m.main.treeRows = innerRows(lay.Left1.H)
 	m.api.tileLeftW, m.api.tileLeftH = left.W, left.H
 	m.api.tileContentW, m.api.tileContentH = lay.Content.W, lay.Content.H
 }
@@ -577,7 +651,7 @@ func StartUnified(g *graph.Graph, projectRoot string, endpoints []frameworks.End
 
 	// Editor round-trips run inside the program via tea.ExecProcess, so a
 	// single run serves the whole session — no quit/restart flash.
-	prog = tea.NewProgram(&shell, tea.WithAltScreen())
+	prog = tea.NewProgram(&shell, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	_, err := prog.Run()
 	return err
 }

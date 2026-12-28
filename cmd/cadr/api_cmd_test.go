@@ -134,3 +134,11 @@ func TestParseRunArgsTUIFlag(t *testing.T) {
 		t.Fatalf("empty args: tui=%v rest=%v", runTUI, rest)
 	}
 }
+
+func TestLoadDefaultRunCmdReadsDotCadrConfig(t *testing.T) {
+	root := writeConfig(t, "api_url: http://127.0.0.1:8005\nrun_cmd: python main.py\nrun_lang: python\n")
+	cmd, lang := loadDefaultRunCmd(root)
+	if cmd != "python main.py" || lang != "python" {
+		t.Fatalf("loadDefaultRunCmd = (%q, %q), want (python main.py, python)", cmd, lang)
+	}
+}

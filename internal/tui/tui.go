@@ -92,6 +92,8 @@ type Model struct {
 	items         []TreeItem
 	expanded      map[string]bool
 	selected      int
+	treeScroll    int // top visible tree item; decoupled from selection
+	treeRows      int // interior rows of the tree tile when hosted by the shell
 	width         int
 	height        int
 	rightMode     Mode
@@ -1133,6 +1135,8 @@ func (m Model) capturesText() bool {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.MouseMsg:
+		m = m.handleMouse(msg)
 	case tea.KeyMsg:
 		const jump = 5
 		key := msg.String()
@@ -1141,6 +1145,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pendingG = false
 			if key == "g" {
 				m.selected = 0
+				m.treeScroll = 0
 				m.playhead = 0
 				m.syncToHistory()
 				return m, nil
@@ -1197,6 +1202,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 									break
 								}
 							}
+							m.ensureTreeVisible(m.treePanelRows())
 						}
 					} else if m.focus == 1 && m.rightMode == ModeFlow {
 						// Search HISTORY (Jump playhead)
@@ -1588,6 +1594,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 	}
 
+	// Keyboard navigation keeps the cursor on screen; mouse scrolling and
+	// clicks adjust the window separately.
+	if _, ok := msg.(tea.KeyMsg); ok {
+		m.ensureTreeVisible(m.treePanelRows())
+	}
+
 	// Update rightItems based on selection
 	m.updateRightItems()
 
@@ -1736,23 +1748,262 @@ func (m Model) cursorFocused() bool { return m.focus == 0 && !m.sectionMuted }
 // contentFocused reports whether the content panel paints its selection bar.
 func (m Model) contentFocused() bool { return m.focus == 1 && !m.sectionMuted }
 
+// treePanelRows is the tree pane's interior height: injected by the shell
+// (which owns the tile rects) or derived from the standalone layout.
+func (m Model) treePanelRows() int {
+	if m.treeRows > 0 {
+		return m.treeRows
+	}
+	if m.width > 0 && m.height > 0 {
+		return innerRows(workbench(m.width, m.height, false).Left1.H)
+	}
+	return 0
+}
+
+// treeWindow returns the visible slice [start, end) of tree items for the
+// current scroll offset. The offset is decoupled from the selection: wheel
+// scrolling moves the window, clicking a visible row selects it in place, and
+// keyboard navigation calls ensureTreeVisible to keep the cursor on screen.
+func (m *Model) treeWindow(height int) (int, int) {
+	n := len(m.items)
+	if n == 0 || height <= 0 {
+		return 0, 0
+	}
+	maxStart := n - height
+	if maxStart < 0 {
+		maxStart = 0
+	}
+	if m.treeScroll < 0 {
+		m.treeScroll = 0
+	}
+	if m.treeScroll > maxStart {
+		m.treeScroll = maxStart
+	}
+	end := m.treeScroll + height
+	if end > n {
+		end = n
+	}
+	return m.treeScroll, end
+}
+
+// clickTreeRow selects the tree item drawn at an interior row of a panel of
+// the given interior height without moving the scroll window.
+func (m *Model) clickTreeRow(relY, height int) bool {
+	start, end := m.treeWindow(height)
+	idx := start + relY
+	if relY < 0 || idx < start || idx >= end || idx >= len(m.items) {
+		return false
+	}
+	m.selected = idx
+	m.previewScroll = 0
+	m.updateRightItems()
+	return true
+}
+
+// ensureTreeVisible minimally scrolls the tree so the selected row is visible.
+// It is used by keyboard navigation, never by wheel scrolling or clicks.
+func (m *Model) ensureTreeVisible(height int) {
+	if height <= 0 || len(m.items) == 0 {
+		m.treeScroll = 0
+		return
+	}
+	if m.selected < 0 {
+		m.selected = 0
+	}
+	if m.selected >= len(m.items) {
+		m.selected = len(m.items) - 1
+	}
+	if m.selected < m.treeScroll {
+		m.treeScroll = m.selected
+	}
+	if m.selected >= m.treeScroll+height {
+		m.treeScroll = m.selected - height + 1
+	}
+	maxStart := len(m.items) - height
+	if maxStart < 0 {
+		maxStart = 0
+	}
+	if m.treeScroll > maxStart {
+		m.treeScroll = maxStart
+	}
+	if m.treeScroll < 0 {
+		m.treeScroll = 0
+	}
+}
+
+// scrollTreeBy moves the tree viewport by delta rows without changing the
+// selected item.
+func (m *Model) scrollTreeBy(delta, height int) {
+	if height <= 0 || len(m.items) == 0 || delta == 0 {
+		return
+	}
+	maxStart := len(m.items) - height
+	if maxStart < 0 {
+		maxStart = 0
+	}
+	m.treeScroll += delta
+	if m.treeScroll < 0 {
+		m.treeScroll = 0
+	}
+	if m.treeScroll > maxStart {
+		m.treeScroll = maxStart
+	}
+}
+
+// flowWindow returns the visible flow groups and their [start, end) window.
+// The camera tracks the playhead's display row and clamps to the group count;
+// m.rightScroll is updated to the clamped window start so rendering and
+// click hit-testing share one source of truth.
+func (m *Model) flowWindow(height int) ([]flowGroup, int, int) {
+	groups := m.flowGroups()
+	visibleCount := height
+	if visibleCount < 1 {
+		visibleCount = 1
+	}
+	cur := flowGroupIndex(groups, m.playhead)
+	if cur < m.rightScroll {
+		m.rightScroll = cur
+	} else if cur >= m.rightScroll+visibleCount {
+		m.rightScroll = cur - visibleCount + 1
+	}
+	if m.rightScroll < 0 {
+		m.rightScroll = 0
+	}
+	maxScroll := len(groups) - visibleCount
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	if m.rightScroll > maxScroll {
+		m.rightScroll = maxScroll
+	}
+	end := m.rightScroll + visibleCount
+	if end > len(groups) {
+		end = len(groups)
+	}
+	return groups, m.rightScroll, end
+}
+
+// clickFlowRow selects the history row at an interior row of the Flow pane.
+func (m *Model) clickFlowRow(relY, height int) bool {
+	groups, start, end := m.flowWindow(height)
+	gi := start + relY
+	if relY < 0 || gi < start || gi >= end || gi >= len(groups) {
+		return false
+	}
+	m.playhead = groups[gi].start
+	m.isLive = false
+	m.syncToHistory()
+	return true
+}
+
+// contentPaneRows is the content pane's usable height after the optional error
+// footer, matching contentLines.
+func (m *Model) contentPaneRows(height int) int {
+	if m.errText != "" && height > 0 {
+		return height - 1
+	}
+	return height
+}
+
+// impactRowItem maps an interior content row to the Impact item drawn there,
+// walking the same 2/3-row item layout as contentLines.
+func (m *Model) impactRowItem(relY, width, paneHeight int) int {
+	if relY < 0 || len(m.rightItems) == 0 {
+		return -1
+	}
+	row := 0
+	for i := range m.rightItems {
+		if row >= paneHeight {
+			break
+		}
+		if relY >= row && relY < row+1 {
+			return i
+		}
+		row++
+		if row >= paneHeight {
+			break
+		}
+		if relY >= row && relY < row+1 {
+			return i
+		}
+		row++
+		res := m.rightItems[i]
+		n := m.graph.Nodes[res.ID]
+		if n != nil {
+			if sig := getSignature(n.Path, res.Line); sig != "" && row < paneHeight {
+				if relY >= row && relY < row+1 {
+					return i
+				}
+				row++
+			}
+		}
+	}
+	return -1
+}
+
+// clickContentRow selects the row clicked in the content pane (Flow or
+// Impact). Preview rows are not selectable; the click still focuses the pane.
+func (m *Model) clickContentRow(relY, width, height int) bool {
+	paneHeight := m.contentPaneRows(height)
+	switch m.rightMode {
+	case ModeFlow:
+		return m.clickFlowRow(relY, paneHeight)
+	case ModeImpact:
+		idx := m.impactRowItem(relY, width, paneHeight)
+		if idx < 0 || idx >= len(m.rightItems) {
+			return false
+		}
+		m.rightSelected = idx
+		return true
+	default:
+		return false
+	}
+}
+
+// wheelContent scrolls the content pane for one mouse-wheel notch. Viewport
+// content (preview/flow) moves wheelScrollRows; Impact selection moves one row.
+func (m *Model) wheelContent(up bool) {
+	switch m.rightMode {
+	case ModeFlow:
+		if up {
+			m.isLive = false
+			m.flowStep(-wheelScrollRows)
+		} else {
+			m.flowStep(wheelScrollRows)
+		}
+	case ModeImpact:
+		delta := 1
+		if up {
+			delta = -1
+		}
+		if len(m.rightItems) == 0 {
+			return
+		}
+		m.rightSelected += delta
+		if m.rightSelected >= len(m.rightItems) {
+			m.rightSelected = len(m.rightItems) - 1
+		}
+		if m.rightSelected < 0 {
+			m.rightSelected = 0
+		}
+	default: // ModePreview
+		if up {
+			m.previewScroll -= wheelScrollRows
+			if m.previewScroll < 0 {
+				m.previewScroll = 0
+			}
+		} else {
+			m.previewScroll += wheelScrollRows
+		}
+	}
+}
+
 // treeLines renders the structure tree into exactly height rows of width cells.
 func (m *Model) treeLines(width, height int) []string {
 	clipStyle := lipgloss.NewStyle().MaxWidth(width)
 	leftLines := make([]string, 0, height)
 
-	start := 0
-	if height > 0 && len(m.items) > height {
-		if m.selected > height/2 {
-			start = m.selected - height/2
-		}
-		if start+height > len(m.items) {
-			start = len(m.items) - height
-		}
-		if start < 0 {
-			start = 0
-		}
-	}
+	start, _ := m.treeWindow(height)
 
 	if len(m.items) == 0 {
 		leftLines = append(leftLines, clipStyle.Render("  "+faintStyle.Render("No source files found")))
@@ -1945,36 +2196,8 @@ func (m *Model) contentLines(width, height int) []string {
 		previewLines := m.renderPreview(rightContentWidth, paneContent)
 		rightLines = append(rightLines, previewLines...)
 	} else if m.rightMode == ModeFlow {
-		groups := m.flowGroups()
-		visibleCount := paneContent
-		if visibleCount < 1 {
-			visibleCount = 1
-		}
-
-		// Camera tracks the playhead's display row (a collapsed group counts
-		// as one row), not the raw history index.
-		cur := flowGroupIndex(groups, m.playhead)
-		if cur < m.rightScroll {
-			m.rightScroll = cur
-		} else if cur >= m.rightScroll+visibleCount {
-			m.rightScroll = cur - visibleCount + 1
-		}
-		if m.rightScroll < 0 {
-			m.rightScroll = 0
-		}
-		maxScroll := len(groups) - visibleCount
-		if maxScroll < 0 {
-			maxScroll = 0
-		}
-		if m.rightScroll > maxScroll {
-			m.rightScroll = maxScroll
-		}
-
-		end := m.rightScroll + visibleCount
-		if end > len(groups) {
-			end = len(groups)
-		}
-		for gi := m.rightScroll; gi < end; gi++ {
+		groups, start, end := m.flowWindow(paneContent)
+		for gi := start; gi < end; gi++ {
 			rightLines = append(rightLines, clipStyle.Render(m.renderFlowRow(groups[gi])))
 		}
 	} else if len(m.rightItems) > 0 {
@@ -2275,7 +2498,7 @@ func StartMonitor(g *graph.Graph, target string, projectRoot string) error {
 		}()
 	}
 
-	prog = tea.NewProgram(&m, tea.WithAltScreen())
+	prog = tea.NewProgram(&m, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	_, err = prog.Run()
 	return err
 }

@@ -939,6 +939,7 @@ func TestEndpointListKeepsSelectionVisible(t *testing.T) {
 	}
 	m.filtered = m.endpoints
 	m.selectedIdx = 10
+	m.ensureEndpointVisible(6)
 
 	view := stripAnsi(m.leftListView(6, 40))
 	rows := strings.Split(view, "\n")
