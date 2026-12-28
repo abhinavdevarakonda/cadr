@@ -88,9 +88,18 @@ func panel(title string, focused bool, lines []string, width, height int) string
 	return strings.Join(rows, "\n")
 }
 
-// tile is one panel rect. W/H are the outer box size, borders included.
+// tile is one panel rect. W/H are the outer box size, borders included; X/Y
+// are the panel's origin in terminal cells. View composition and mouse
+// hit-testing both read these rects so clicks and drawn rows can never drift.
 type tile struct {
+	X, Y int
 	W, H int
+}
+
+// contains reports whether a terminal cell falls inside the tile's box,
+// borders included.
+func (t tile) contains(x, y int) bool {
+	return x >= t.X && x < t.X+t.W && y >= t.Y && y < t.Y+t.H
 }
 
 // workbenchRects is the single row/column budget for the workbench: identity
@@ -160,8 +169,8 @@ func workbench(width, height int, twoTiles bool) workbenchRects {
 	}
 
 	rects := workbenchRects{
-		Identity: tile{W: leftW, H: identH},
-		Content:  tile{W: rightW, H: bodyH},
+		Identity: tile{X: 0, Y: 0, W: leftW, H: identH},
+		Content:  tile{X: leftW, Y: 0, W: rightW, H: bodyH},
 	}
 
 	if twoTiles && width >= degradeWidth && height >= degradeHeight {
@@ -181,12 +190,12 @@ func workbench(width, height int, twoTiles bool) workbenchRects {
 		if bottom < 1 {
 			bottom = 1
 		}
-		rects.Left1 = tile{W: leftW, H: top + 2}
-		rects.Left2 = tile{W: leftW, H: bottom + 2}
+		rects.Left1 = tile{X: 0, Y: identH, W: leftW, H: top + 2}
+		rects.Left2 = tile{X: 0, Y: identH + top + 2, W: leftW, H: bottom + 2}
 		return rects
 	}
 
-	rects.Left1 = tile{W: leftW, H: bodyH - identH}
+	rects.Left1 = tile{X: 0, Y: identH, W: leftW, H: bodyH - identH}
 	if rects.Left1.H < 1 {
 		rects.Left1.H = 1
 	}

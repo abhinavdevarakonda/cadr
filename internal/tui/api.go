@@ -391,6 +391,7 @@ type APIModel struct {
 	externalEndpoints   []frameworks.Endpoint
 	filteredExternal    []frameworks.Endpoint
 	selectedExternalIdx int
+	endpointScroll      int // first visible endpoint entry; decoupled from selection
 	apiConfig           APIConfig
 	graph               *graph.Graph
 
@@ -872,6 +873,7 @@ func (m *APIModel) applyFilter() {
 	}
 	m.selectedIdx = 0
 	m.selectedExternalIdx = 0
+	m.endpointScroll = 0
 }
 
 // requestSpec is everything needed to perform one API call. It is built from
@@ -1167,6 +1169,9 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
 	switch msg := msg.(type) {
+	case tea.MouseMsg:
+		m = m.handleMouse(msg)
+		return m, nil
 	case tea.KeyMsg:
 		key := msg.String()
 
@@ -1282,6 +1287,7 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// Back to the full list: the search found its target and
 					// the highlight follows it into the unfiltered view.
 					m.exitSearch()
+					m.ensureEndpointVisible(m.endpointViewHeight())
 				case "backspace":
 					if len(m.searchVal) > 0 {
 						m.searchVal = m.searchVal[:len(m.searchVal)-1]
@@ -1296,10 +1302,12 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 
+			moved := false
 			switch key {
 			case "q":
 				return m, tea.Quit
 			case "j", "down":
+				moved = true
 				if m.activeSection == 1 {
 					if m.selectedExternalIdx < len(m.filteredExternal)-1 {
 						m.selectedExternalIdx++
@@ -1310,6 +1318,7 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 			case "k", "up":
+				moved = true
 				if m.activeSection == 1 {
 					if m.selectedExternalIdx > 0 {
 						m.selectedExternalIdx--
@@ -1321,14 +1330,19 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case "n":
 				m.nextSearchMatch()
+				moved = true
 			case "[":
 				m.activeSection = 0
+				m.endpointScroll = 0
+				moved = true
 				ep := m.getCurrentEndpoint()
 				if ep.Framework == "external" {
 					m.rightTab = TabResponse
 				}
 			case "]":
 				m.activeSection = 1
+				m.endpointScroll = 0
+				moved = true
 				m.rightTab = TabResponse
 			case "l", "right":
 				ep := m.getCurrentEndpoint()
@@ -1396,6 +1410,9 @@ func (m APIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.persistCurrentRequest(ep, saved)
 					return m, sendRequest(m.requestSpecFromSaved(ep, urlStr, saved))
 				}
+			}
+			if moved {
+				m.ensureEndpointVisible(m.endpointViewHeight())
 			}
 			return m, nil
 		}
@@ -1848,31 +1865,293 @@ const (
 	endpointMethodCol = 7 // widest verb (OPTIONS) plus one cell of gap
 )
 
-// visibleEndpoints returns the [start, end) window of entries that fits `rows`
-// rows with the selected entry fully visible. The window grows upward first
-// (earlier entries are the context for the one you are walking into), then
-// downward with whatever budget is left.
-func visibleEndpoints(costs []int, selected, rows int) (int, int) {
-	if len(costs) == 0 || rows <= 0 {
-		return 0, 0
+// visibleEndpointWindow is the endpoint list's visible slice plus the row
+// costs it was derived from. The window starts at endpointScroll, decoupled
+// from the selected entry, so wheel scrolling moves the window without moving
+// the highlight and clicking a visible row selects in place. Rendering and
+// click hit-testing share it.
+func (m APIModel) visibleEndpointWindow(height int) (entries []endpointEntry, costs []int, start, end int) {
+	entries = m.endpointEntries()
+	if len(entries) == 0 || height <= 1 {
+		return entries, nil, 0, 0
 	}
-	if selected < 0 {
-		selected = 0
+	costs = make([]int, len(entries))
+	for i, e := range entries {
+		costs[i] = endpointRowCost(e)
 	}
-	if selected >= len(costs) {
-		selected = len(costs) - 1
+	start = m.endpointScroll
+	if start < 0 {
+		start = 0
 	}
-	total := costs[selected]
-	start, end := selected, selected+1
-	for start > 0 && total+costs[start-1] <= rows {
-		start--
-		total += costs[start]
+	if start >= len(entries) {
+		start = len(entries) - 1
 	}
-	for end < len(costs) && total+costs[end] <= rows {
-		total += costs[end]
+	budget := height - 1
+	end = start
+	total := 0
+	for end < len(entries) {
+		c := costs[end]
+		if end > start && total+c > budget {
+			break
+		}
+		total += c
 		end++
+		if total >= budget {
+			break
+		}
 	}
-	return start, end
+	return entries, costs, start, end
+}
+
+// endpointMaxScroll is the largest valid top entry index: the last page fills
+// the list from that entry to the end, with no dead blank page below it.
+func endpointMaxScroll(costs []int, budget int) int {
+	n := len(costs)
+	if n == 0 {
+		return 0
+	}
+	if budget < 1 {
+		budget = 1
+	}
+	total := 0
+	start := n
+	for i := n - 1; i >= 0; i-- {
+		c := costs[i]
+		if start < n && total+c > budget {
+			break
+		}
+		total += c
+		start = i
+		if total >= budget {
+			break
+		}
+	}
+	return start
+}
+
+// endpointViewHeight is the endpoint list's interior row budget.
+func (m APIModel) endpointViewHeight() int {
+	_, leftH, _, _ := m.apiLayout()
+	return leftH
+}
+
+// ensureEndpointVisible minimally scrolls the list so the selected endpoint is
+// visible. Keyboard navigation calls it; wheel scrolling and clicks do not.
+func (m *APIModel) ensureEndpointVisible(height int) {
+	entries := m.endpointEntries()
+	if len(entries) == 0 || height <= 1 {
+		m.endpointScroll = 0
+		return
+	}
+	costs := make([]int, len(entries))
+	for i, e := range entries {
+		costs[i] = endpointRowCost(e)
+	}
+	budget := height - 1
+	maxStart := endpointMaxScroll(costs, budget)
+	if m.endpointScroll < 0 {
+		m.endpointScroll = 0
+	}
+	if m.endpointScroll > maxStart {
+		m.endpointScroll = maxStart
+	}
+	sel := m.selectedIdx
+	if m.activeSection == 1 {
+		sel = m.selectedExternalIdx
+	}
+	if sel < 0 {
+		sel = 0
+	}
+	if sel >= len(entries) {
+		sel = len(entries) - 1
+	}
+	if sel < m.endpointScroll {
+		m.endpointScroll = sel
+		return
+	}
+	total := 0
+	for i := m.endpointScroll; i <= sel && i < len(entries); i++ {
+		total += costs[i]
+	}
+	for total > budget && m.endpointScroll < sel {
+		total -= costs[m.endpointScroll]
+		m.endpointScroll++
+	}
+	if m.endpointScroll > maxStart {
+		m.endpointScroll = maxStart
+	}
+}
+
+// scrollEndpointWindow moves the endpoint list window by roughly deltaRows
+// rows without changing the selected endpoint.
+func (m *APIModel) scrollEndpointWindow(deltaRows, height int) {
+	if deltaRows == 0 || height <= 1 {
+		return
+	}
+	entries := m.endpointEntries()
+	if len(entries) == 0 {
+		m.endpointScroll = 0
+		return
+	}
+	costs := make([]int, len(entries))
+	for i, e := range entries {
+		costs[i] = endpointRowCost(e)
+	}
+	maxStart := endpointMaxScroll(costs, height-1)
+	top := m.endpointScroll
+	if top < 0 {
+		top = 0
+	}
+	if top > maxStart {
+		top = maxStart
+	}
+	if deltaRows > 0 {
+		moved := 0
+		for top < maxStart && moved < deltaRows {
+			moved += costs[top]
+			top++
+		}
+		if top > maxStart {
+			top = maxStart
+		}
+	} else {
+		moved := 0
+		for top > 0 && moved < -deltaRows {
+			top--
+			moved += costs[top]
+		}
+	}
+	m.endpointScroll = top
+}
+
+// clickEndpointRow selects the endpoint (or its stats line) drawn at an
+// interior row of the endpoint list. Row 0 is the section header.
+func (m *APIModel) clickEndpointRow(relY, height int) bool {
+	if relY <= 0 || m.screen != ListScreen {
+		return false
+	}
+	entries, costs, start, end := m.visibleEndpointWindow(height)
+	if len(entries) == 0 || costs == nil {
+		return false
+	}
+	row := relY - 1
+	acc := 0
+	for i := start; i < end; i++ {
+		if row >= acc && row < acc+costs[i] {
+			if m.activeSection == 1 {
+				m.selectedExternalIdx = i
+			} else {
+				m.selectedIdx = i
+			}
+			return true
+		}
+		acc += costs[i]
+	}
+	return false
+}
+
+// callGraphWindow returns the visible [start, end) node window for a call
+// graph pane of the given interior height (two rows per node).
+func callGraphWindow(nodes []*CallTreeNode, selIdx, height int) (start, end, nodesPerPage int) {
+	nodesPerPage = height / 2
+	if nodesPerPage <= 0 {
+		nodesPerPage = 1
+	}
+	if len(nodes) == 0 {
+		return 0, 0, nodesPerPage
+	}
+	start = 0
+	if len(nodes) > nodesPerPage {
+		if selIdx >= nodesPerPage/2 {
+			start = selIdx - nodesPerPage/2
+		}
+		if start+nodesPerPage > len(nodes) {
+			start = len(nodes) - nodesPerPage
+		}
+		if start < 0 {
+			start = 0
+		}
+	}
+	end = start + nodesPerPage
+	if end > len(nodes) {
+		end = len(nodes)
+	}
+	return start, end, nodesPerPage
+}
+
+// clampedCallGraphSelection returns a valid selectedCallGraphIdx for nodes.
+func (m APIModel) clampedCallGraphSelection(nodes []*CallTreeNode) int {
+	selIdx := m.selectedCallGraphIdx
+	if selIdx < 0 {
+		selIdx = 0
+	}
+	if selIdx >= len(nodes) {
+		selIdx = len(nodes) - 1
+	}
+	return selIdx
+}
+
+// clickCallGraphRow selects the call-graph node whose two-line block contains
+// the clicked interior row.
+func (m *APIModel) clickCallGraphRow(relY, height int) bool {
+	ep := m.getCurrentEndpoint()
+	if ep.Framework == "external" || m.rightTab != TabCallGraph {
+		return false
+	}
+	_, nodes := m.getCurrentCallTree()
+	if len(nodes) == 0 || relY < 0 {
+		return false
+	}
+	selIdx := m.clampedCallGraphSelection(nodes)
+	start, end, _ := callGraphWindow(nodes, selIdx, height)
+	nodeRow := relY / 2
+	if start+nodeRow < start || start+nodeRow >= end {
+		return false
+	}
+	m.selectedCallGraphIdx = start + nodeRow
+	return true
+}
+
+// wheelContent scrolls the content pane for one mouse-wheel notch: response
+// text by wheelScrollRows, call-graph selection by one node.
+func (m *APIModel) wheelContent(up bool) {
+	ep := m.getCurrentEndpoint()
+	if ep.Framework != "external" && m.rightTab == TabCallGraph {
+		_, nodes := m.getCurrentCallTree()
+		if len(nodes) == 0 {
+			return
+		}
+		sel := m.clampedCallGraphSelection(nodes)
+		if up {
+			sel--
+		} else {
+			sel++
+		}
+		if sel < 0 {
+			sel = 0
+		}
+		if sel >= len(nodes) {
+			sel = len(nodes) - 1
+		}
+		m.selectedCallGraphIdx = sel
+		return
+	}
+	_, _, contentW, contentH := m.apiLayout()
+	maxScroll := m.responseLinesCount(panelContentWidth(contentW)) - contentH
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	if up {
+		m.responseScrollY -= wheelScrollRows
+	} else {
+		m.responseScrollY += wheelScrollRows
+	}
+	if m.responseScrollY < 0 {
+		m.responseScrollY = 0
+	}
+	if m.responseScrollY > maxScroll {
+		m.responseScrollY = maxScroll
+	}
 }
 
 // endpointListRows renders a windowed slice of entries into at most height rows
@@ -1943,7 +2222,7 @@ func (m APIModel) leftListView(height int, width int) string {
 		return ""
 	}
 	rows := []string{m.leftListHeader(width)}
-	entries := m.endpointEntries()
+	entries, _, start, end := m.visibleEndpointWindow(height)
 	if len(entries) == 0 {
 		empty := "  No local endpoints found."
 		if m.activeSection == 1 {
@@ -1951,15 +2230,10 @@ func (m APIModel) leftListView(height int, width int) string {
 		}
 		rows = append(rows, faintStyle.Render(clipRunes(empty, width)))
 	} else {
-		costs := make([]int, len(entries))
-		for i, e := range entries {
-			costs[i] = endpointRowCost(e)
-		}
 		selected := m.selectedIdx
 		if m.activeSection == 1 {
 			selected = m.selectedExternalIdx
 		}
-		start, end := visibleEndpoints(costs, selected, height-1)
 		rows = append(rows, m.endpointListRows(entries[start:end], selected-start, height-1, width)...)
 	}
 	for len(rows) < height {
@@ -2259,34 +2533,11 @@ func (m APIModel) rightCallGraphView(height int, width int) string {
 		}
 	} else {
 		// cap selection idx
-		selIdx := m.selectedCallGraphIdx
-		if selIdx < 0 {
-			selIdx = 0
-		}
-		if selIdx >= len(nodes) {
-			selIdx = len(nodes) - 1
-		}
+		selIdx := m.clampedCallGraphSelection(nodes)
 
 		// each node takes exactly 2 lines (line 1: function name, line 2: file and line)
-		nodesPerPage := height / 2
-		if nodesPerPage <= 0 {
-			nodesPerPage = 1
-		}
-
-		start := 0
-		if len(nodes) > nodesPerPage {
-			if selIdx >= nodesPerPage/2 {
-				start = selIdx - nodesPerPage/2
-			}
-			if start+nodesPerPage > len(nodes) {
-				start = len(nodes) - nodesPerPage
-			}
-			if start < 0 {
-				start = 0
-			}
-		}
-
-		for i := start; i < len(nodes) && i < start+nodesPerPage; i++ {
+		start, end, _ := callGraphWindow(nodes, selIdx, height)
+		for i := start; i < end; i++ {
 			node := nodes[i]
 			selPrefix := "  "
 			if m.rightFocused() && i == selIdx {
@@ -2651,7 +2902,7 @@ func StartAPI(endpoints []frameworks.Endpoint, config APIConfig, g *graph.Graph,
 	model := newAPIModel(endpoints, config, g, startGlobal)
 
 	for {
-		p := tea.NewProgram(&model, tea.WithAltScreen())
+		p := tea.NewProgram(&model, tea.WithAltScreen(), tea.WithMouseCellMotion())
 		if _, err := p.Run(); err != nil {
 			return err
 		}

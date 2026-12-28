@@ -273,7 +273,7 @@ func main() {
 
 		if cmdStr == "" {
 			fmt.Println("Usage: cadr run [-l <language>] [--tui] [<command>]")
-			fmt.Println("Error: No command specified, and no 'run_cmd' found in cadr.yaml.")
+			fmt.Println("Error: No command specified, and no 'run_cmd' found in .cadr/config.yaml.")
 			return
 		}
 
@@ -309,7 +309,7 @@ func main() {
 
 		if cmdStr == "" {
 			fmt.Println("Usage: cadr rec [-l <language>] [<command>]")
-			fmt.Println("Error: No command specified, and no 'run_cmd' found in cadr.yaml.")
+			fmt.Println("Error: No command specified, and no 'run_cmd' found in .cadr/config.yaml.")
 			return
 		}
 

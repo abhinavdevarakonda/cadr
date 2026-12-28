@@ -140,7 +140,7 @@ Notes:
 2. The identity row starts with the project directory name, then the focused section's state: `myproj · 210 fn ● live · go, js, py` on `1`, `myproj · 9 ep ● live · http://localhost:8080` on `2`, `myproj · ● live · cadr run "go run ."` on the logs page. Languages are file extensions. The row is clipped from the right: languages/URL first, then the project name; the counts and the live dot never drop.
 3. The live dot means a traced app is connected to the listener (`cadr run`, `cadr rec`): `● live` while it runs, `○ offline` after it exits. Standalone `cadr api` has no listener, so it shows no dot.
 4. `?` shows the full keybinding overlay.
-5. On the logs page, `j` / `k` scroll and `G` re-pins to the bottom. New lines are followed live.
+5. On the logs page, `j` / `k` scroll, `h` / `l` (or Left/Right) scroll sideways, and `G` re-pins to the bottom. New lines are followed live. Mouse wheel scrolls vertically in every panel and horizontally in logs; on the structure tree and endpoint list the wheel moves the window without moving the highlight, and click focuses a panel and selects the clicked tree, Flow, Impact, endpoint, or call-graph row in place.
 6. The standalone `cadr api` command still works. It renders the same panels without the numbers (there is no other panel to focus).
 
 ### cadr run --tui
