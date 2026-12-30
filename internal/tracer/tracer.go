@@ -194,8 +194,23 @@ func RunCommand(fullCmd string, opts RunOptions) error {
 		cmd.Env = append(cmd.Env, "CADR_SOCKET="+cfg.Socket)
 	}
 
-	hookDir, err := agents.SetupHookDir(agent)
-	if err != nil {
+	var hookDir string
+	var err error
+	if lang == "csharp" {
+		notify := func(line string) {
+			if opts.OnDiagnostic != nil {
+				opts.OnDiagnostic(line)
+				return
+			}
+			fmt.Fprintln(os.Stderr, line)
+		}
+		root, _ := os.Getwd()
+		cmd.Env = append(cmd.Env, "CADR_ROOT="+root)
+		if hookDir, err = prepareDotnetHook(agent, parts, root, notify); err != nil {
+			notify(fmt.Sprintf("cadr: running without tracing: %v", err))
+			agent.EnvVar = ""
+		}
+	} else if hookDir, err = agents.SetupHookDir(agent); err != nil {
 		return fmt.Errorf("failed to setup agent hooks: %v", err)
 	}
 
@@ -208,11 +223,15 @@ func RunCommand(fullCmd string, opts RunOptions) error {
 		if agent.EnvValue != "" {
 			// direct value mode (e.g., NODE_OPTIONS="--require /path/to/js_trace.js")
 			value := strings.ReplaceAll(agent.EnvValue, "{hookDir}", hookDir)
+			separator := agent.EnvSeparator
+			if separator == "" {
+				separator = " "
+			}
 			pathFound := false
 			for i, env := range cmd.Env {
 				if strings.HasPrefix(env, agent.EnvVar+"=") {
 					existing := strings.TrimPrefix(env, agent.EnvVar+"=")
-					cmd.Env[i] = agent.EnvVar + "=" + value + " " + existing
+					cmd.Env[i] = agent.EnvVar + "=" + value + separator + existing
 					pathFound = true
 					break
 				}

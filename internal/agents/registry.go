@@ -12,6 +12,7 @@ type Agent struct {
 	Files         embed.FS
 	EnvVar        string
 	EnvValue      string
+	EnvSeparator  string // between EnvValue and an existing value; default " "
 	TraceEnvVar   string
 	TraceEnvValue string
 }

@@ -44,7 +44,7 @@ func projectMentions(files []string, needles ...string) bool {
 }
 
 // DetectAll runs every static framework detector over the scanned files and
-// returns their endpoints in a stable order (flask, fastapi, gin, node).
+// returns their endpoints in a stable order (flask, fastapi, gin, node, aspnet).
 // A detector that fails to load its query is skipped rather than hiding the
 // endpoints found by the others.
 func DetectAll(files []string) []Endpoint {
@@ -60,6 +60,10 @@ func DetectAll(files []string) []Endpoint {
 		endpoints = append(endpoints, eps...)
 	}
 	if eps, err := DetectNodeEndpoints(files); err == nil {
+		endpoints = append(endpoints, eps...)
+	}
+
+	if eps, err := DetectAspNetEndpoints(files); err == nil {
 		endpoints = append(endpoints, eps...)
 	}
 

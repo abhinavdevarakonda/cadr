@@ -59,10 +59,11 @@ and `cadr trace clear` removes it.
 ### Errors
 
 A panic or uncaught exception is recovered from the stderr of the recorded process, localized
-to a `file:line` (Go panic goroutine stacks, `net/http`-recovered handler panics, and Python
-tracebacks are all parsed), and written to `<id>.errors.json`. A handled error that leaves the
+to a `file:line` (Go panic goroutine stacks, `net/http`-recovered handler panics, Python
+tracebacks, and .NET exceptions are all parsed), and written to `<id>.errors.json`. A handled error that leaves the
 process running is not a crash record; a panic that `net/http` recovers is, even though the run
-then exits 0. Stopping a server with Ctrl-C still records the crash seen just before it.
+then exits 0. So is an exception behind a failed (5xx) ASP.NET Core request, which cadr's hook prints
+to stderr as `Request exception. ...`, wherever the app itself logs. Stopping a server with Ctrl-C still records the crash seen just before it.
 In the two-process workflow (`cadr .` for the TUI, `cadr run "<cmd>"` for the app),
 `cadr run` forwards each crash to the listening TUI over the trace socket, so the TUI
 marks the failing function too.

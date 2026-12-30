@@ -39,7 +39,9 @@ func (s *Summary) AddGraphAnomalies(static []StaticFunc, maxSamples int) {
 				return true
 			}
 		}
-		return false
+		// Some runtimes only know a line inside the function, not where it starts.
+		_, ok := LookupContaining(static, f.File, f.Line)
+		return ok
 	}
 
 	var dynamicOnly []string

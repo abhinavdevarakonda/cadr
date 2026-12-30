@@ -39,6 +39,13 @@ cadr currently supports automatic route and parameter detection for:
   - Path constants are followed across files: `require`/`import` (named, renamed, namespace, destructured), `module.exports` object re-exports, `export const`, and `export ... from './m'` hops.
   - Prefixes from `app.use(...)`/`fastify.register(...)` are resolved in the same file only; a router mounted in `server.js` and declared in `routes/users.js` is listed without the mount prefix.
   - **Not supported yet:** NestJS (`@Controller` + `@Get` on class methods).
+- **C# / .NET:** ASP.NET Core
+  - Controllers: `[Route]`, `[HttpGet]`/`[HttpPost]`/…, `[AcceptVerbs]`, several routes per class or action, absolute `/` and `~/` templates, `[controller]`/`[action]`/`[area]` tokens, `[ActionName]`, `[NonAction]`, and routes and actions inherited from a base controller in the project. An action without a verb attribute expands to `GET`/`POST`/`PUT`/`PATCH`/`DELETE`.
+  - Minimal APIs: `MapGet`/`MapPost`/`MapPut`/`MapDelete`/`MapPatch`/`MapMethods`/`Map`, nested `MapGroup` prefixes, and groups passed to a method in another file (`app.MapGroup("/books").MapBooks()`).
+  - Route templates may use constants from any file, `+`, interpolated strings, and `nameof`.
+  - Path parameters keep their type (`{id:int}` is `<int:id>`). Optional ones (`{page?}`, `{page=1}`) are marked in the form; leaving one blank drops its segment from the URL.
+  - Conventional routes (`MapControllerRoute`) and routes built at run time are added after the app has run once under `cadr run` or `cadr rec`: ASP.NET Core's own route list is saved in `.cadr/cache/aspnet_routes.<App>.json`. Routes found in the source take precedence, and a saved route is ignored once its source file changes.
+  - **Not supported yet:** .NET Framework / Web API 2, Razor Pages, FastEndpoints, and Carter.
 
 ---
 
@@ -111,7 +118,7 @@ cadr api
 
 `cadr .` (the unified shell) hosts the same Explorer in the `[2]-Endpoints` panel of the workbench page — `2` focuses that panel, `1` focuses the structure panel, `3` opens the server logs. The layout never reflows when you switch panels: only the accent border moves. The standalone command above renders the same two panels with plain titles (`Endpoints` / `Response`), because there is no other panel to focus.
 
-cadr scans your project files using Tree-sitter AST queries, identifies your framework, extracts all routes, and defaults the target URL to your local dev port (`http://localhost:5000` Flask, `http://localhost:8081` FastAPI, `http://localhost:8080` Gin, `http://localhost:3000` Node/Express). Every URL is configurable — see [Configuration](#configuration).
+cadr scans your project files using Tree-sitter AST queries, identifies your framework, extracts all routes, and defaults the target URL to your local dev port (`http://localhost:5000` Flask, `http://localhost:8081` FastAPI, `http://localhost:8080` Gin, `http://localhost:3000` Node/Express, the `launchSettings.json` address for ASP.NET Core). Every URL is configurable — see [Configuration](#configuration).
 
 > `cadr api` also reads `.cadr/cache/endpoints.json` when a previous `cadr run`/`cadr rec` session recorded routes at runtime; that cache takes precedence over static detection.
 
@@ -213,6 +220,7 @@ flask_api_url:   http://localhost:5000
 fastapi_api_url: http://localhost:8081
 gin_api_url:     http://localhost:8080
 node_api_url:    http://localhost:3000
+aspnet_api_url:  http://localhost:5000
 api_url:         http://localhost:9000   # optional: overrides every framework URL
 api_timeout:     10s                     # 30s | 30 | 30000ms
 ```
@@ -223,7 +231,8 @@ api_timeout:     10s                     # 30s | 30 | 30000ms
 | `fastapi_api_url` | `http://localhost:8081` | **8081**, not 8000 |
 | `gin_api_url` | `http://localhost:8080` | `PORT` env var sets the default when this key is absent |
 | `node_api_url` | `http://localhost:3000` | Express / Fastify / Koa-router |
-| `api_url` | — | When set, overrides all four framework URLs above |
+| `aspnet_api_url` | from `Properties/launchSettings.json` | The `http://` address of the `Project` profile. `http://localhost:5000` when there is none, or when several projects use different ones |
+| `api_url` | — | When set, overrides all five framework URLs above |
 | `api_timeout` | `10s` | Accepts a Go duration (`30s`), bare seconds (`30`), or `30000ms`. Invalid values keep 10s and print one warning |
 
 A per-request timeout failure renders `Error: timed out after 30s — raise api_timeout in .cadr/config.yaml`.

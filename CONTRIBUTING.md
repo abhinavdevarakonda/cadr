@@ -44,12 +44,12 @@ cadr is built around three independent, cooperating subsystems:
 - `cmd/cadr/`: CLI entrypoints (`main.go`, `api_cmd.go`, `trace_cmd.go`).
 - `internal/graph/`: In-memory directed graph storing directories, files, functions, and endpoints.
 - `internal/analyzer/`: Project directory walker, lexical proximity resolution (`findCallee`, `findCaller`), and transitive BFS dependency analysis (`impact.go`).
-- `internal/lang/`: Language configuration interfaces and Tree-sitter grammar bindings (Python, Go, JavaScript, C).
+- `internal/lang/`: Language configuration interfaces and Tree-sitter grammar bindings (Python, Go, JavaScript, C#, C). `internal/lang/csharp` walks the syntax tree directly instead of using a `.scm` query, because resolving C# calls needs an index of types across files.
 - `queries/`: Tree-sitter Scheme queries (`.scm`) for AST extraction.
 - `internal/tracer/`: IPC socket listener, process supervisor, and run storage engine (`run_store.go`).
-- `internal/agents/`: Embedded runtime hooks (`py_trace.py`, `js_trace.js`, `sitecustomize.py`) plus the vendored JS parsers (`acorn.js`, `acorn-walk.js`); bump them with `scripts/vendor-acorn.sh <acorn-version> <acorn-walk-version>` (regenerates the provenance headers and licenses).
+- `internal/agents/`: Embedded runtime hooks (`py_trace.py`, `js_trace.js`, `sitecustomize.py`) plus the vendored JS parsers (`acorn.js`, `acorn-walk.js`); bump them with `scripts/vendor-acorn.sh <acorn-version> <acorn-walk-version>` (regenerates the provenance headers and licenses). `cs_trace.cs` is the ASP.NET Core hook: it ships as source, and `internal/tracer/dotnet.go` compiles it on first use for the .NET version of the traced app.
 - `internal/toolwrap/`: Go build-time toolchain interception, AST rewriter (`instrument.go`), and runtime templates (`runtime_template.go`).
-- `internal/frameworks/`: Static HTTP route extractors for Flask, FastAPI, and Gin.
+- `internal/frameworks/`: Static HTTP route extractors for Flask, FastAPI, Gin, Node.js frameworks, and ASP.NET Core.
 - `internal/tui/`: Terminal user interface implementations (main explorer, API explorer).
 - `internal/server/`: Model Context Protocol (MCP) server implementation for AI agents.
 
