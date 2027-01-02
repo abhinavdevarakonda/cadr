@@ -260,6 +260,10 @@ Core controls:
 - **C**
   - Static Graph: Functions, declarations, and call references (`.c` and `.h`; C++ files are not scanned).
   - Dynamic Tracing: In roadmap (`-finstrument-functions`).
+- **Rust**
+  - Static Graph: Free functions and methods in `impl` blocks, including trait impls and generic impls. Calls are matched for direct, method, path (`Type::new`, `module::func`), and turbofish forms.
+  - Dynamic Tracing: Not supported yet.
+  - Frameworks: Not supported yet.
 
 ---
 
@@ -369,6 +373,7 @@ For the full 16-tool reference and agent prompts, see the [MCP Server Guide](doc
    When several functions share one source line, their calls are credited to the first of them.
 - **.NET tracing**: a request lasts from the moment its route is matched until the response is complete, so it includes filters and middleware
    after routing. `dotnet watch` runs untraced (it needs the startup hook for itself), and so does `dotnet test`. Only route values are recorded, never query strings, headers, or bodies.
+- **Rust static graph**: trait method declarations without a body and closures are not graph functions, and macro invocations (`println!`, `vec!`, …) are not calls. A call on an instance receiver (`value.method()`) has no known type at this level, so it falls back to name matching against functions of the same name, preferring the same directory; calls with no candidate are left out. Module prefixes come from the file name, so `src/a/mod.rs` and `src/b/mod.rs` would share a prefix. Live tracing and API framework detection are not supported yet.
 - **Go Standalone Binaries:** `cadr run` instruments execution verbs (`go run`, `go test`). Standalone `go build` invocations are deliberately uninstrumented so production release binaries remain untouched.
 - **Error attribution:** only failures that `cadr` can see on stderr are recorded — uncaught panics/exceptions, panics recovered by `net/http`, and exceptions behind a failed (5xx) ASP.NET Core request. Any other application that handles an error and keeps running leaves no crash record; the raw stderr tail is still kept in `.cadr/traces/runs/<id>.stderr.log`. Frames outside the project, or at module level, are not attributed to a function.
 - **Docker and Remote Containers:** When running target applications inside containers or remote environments, run with `--tcp` (or set `protocol: tcp` in config) instead of Unix Domain Sockets so the tracer can route events over network interfaces.

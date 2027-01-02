@@ -24,6 +24,7 @@ import (
 	_ "github.com/abhinavdevarakonda/cadr/internal/lang/golang"
 	_ "github.com/abhinavdevarakonda/cadr/internal/lang/javascript"
 	_ "github.com/abhinavdevarakonda/cadr/internal/lang/python"
+	_ "github.com/abhinavdevarakonda/cadr/internal/lang/rust"
 	"github.com/abhinavdevarakonda/cadr/internal/server"
 	"github.com/abhinavdevarakonda/cadr/internal/toolwrap"
 	"github.com/abhinavdevarakonda/cadr/internal/tracer"
